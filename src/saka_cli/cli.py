@@ -23,6 +23,7 @@ from pysaka import (
     ApiError,
     RateLimitedError,
 )
+from pysaka.blog import BlogListError, SkippedPost
 
 from saka_cli.logging_setup import setup_logging
 from saka_cli.strings import get_string, set_language, get_language
@@ -79,6 +80,9 @@ def detect_system_language():
 # CLI Config
 DEFAULT_OUTPUT = "output"
 DEFAULT_CONFIG = "config.json"
+# Date part of the folder of a post without a date. Real ones are eight digits,
+# so it cannot collide with them and sorts after them.
+UNDATED_BLOG_DATE = "undated"
 CLI_PREFS_FILE = "cli_preferences.json"
 
 
@@ -251,7 +255,7 @@ class SakaCLI:
         temp_group = Group(config["service"])
         temp_cli = SakaCLI(group=temp_group)
         if not temp_cli.check_tos():
-            sys.exit(0)  # Exit if declined in wizard
+            sys.exit(1)  # Declined: nothing is backed up
 
         # 1. Output Directory
         user_out = input(get_string("interactive_out").format(DEFAULT_OUTPUT)).strip()
@@ -270,7 +274,17 @@ class SakaCLI:
             # Blog Flow
             print(get_string("blog_fetching_members"))
             blog_cli = SakaCLI(group=Group(config["service"]))
-            members = asyncio.run(blog_cli.fetch_blog_members())
+            try:
+                members = asyncio.run(blog_cli.fetch_blog_members())
+            except BlogListError as e:
+                logger.error(
+                    get_string("blog_members_unavailable"),
+                    reason=e.reason,
+                    status=e.status_code,
+                )
+                config["_failed"] = True
+                print(get_string("interactive_end"))
+                return config
 
             print(get_string("blog_select_members"))
             for m_id, m_name in members.items():
@@ -300,24 +314,42 @@ class SakaCLI:
         print(get_string("msg_fetching_members"))
         msg_cli = SakaCLI(group=Group(config["service"]))
         try:
-            members = asyncio.run(msg_cli.fetch_msg_members(config["include_offline"]))
-        except SessionExpiredError:
-            print(get_string("session_expired_prompt"))
             try:
-                # Reuse the robust setup wizard for login (handles Chrome install, config, etc.)
-                asyncio.run(msg_cli.setup_wizard())
+                members = asyncio.run(
+                    msg_cli.fetch_msg_members(config["include_offline"])
+                )
+            except AuthError:  # a new sign-in overwrites the stored one
+                print(get_string("session_expired_prompt"))
+                try:
+                    # Reuse the robust setup wizard for login (handles Chrome install, config, etc.)
+                    asyncio.run(msg_cli.setup_wizard())
 
-                # Re-initialize client to pick up the newly saved credentials from storage
-                # This ensures we have a clean state with the fresh token/cookies
-                msg_cli = SakaCLI(group=Group(config["service"]))
+                    # Re-initialize client to pick up the newly saved credentials from storage
+                    # This ensures we have a clean state with the fresh token/cookies
+                    msg_cli = SakaCLI(group=Group(config["service"]))
+                except Exception as e:
+                    logger.error(
+                        get_string("run_sign_in_failed"), error_type=type(e).__name__
+                    )
+                    config["_failed"] = True
+                    print(get_string("interactive_end"))
+                    return config
 
                 # Retry fetching members
                 members = asyncio.run(
                     msg_cli.fetch_msg_members(config["include_offline"])
                 )
-            except Exception as e:
-                logger.error(f"Login failed: {e}")
-                members = []
+        except (ApiError, AuthError) as e:
+            # A sign-in problem does not go away by waiting.
+            key = (
+                "run_sign_in_failed"
+                if isinstance(e, AuthError)
+                else "run_groups_unavailable"
+            )
+            logger.error(get_string(key), error_type=type(e).__name__)
+            config["_failed"] = True
+            print(get_string("interactive_end"))
+            return config
 
         if not members:
             logger.warning(get_string("msg_no_members"))
@@ -571,6 +603,10 @@ class SakaCLI:
 
         Returns:
             List of group dicts with 'id' and 'name' (member info).
+
+        Raises:
+            ApiError: The service refused or failed the group list.
+            AuthError: The stored sign-in no longer works.
         """
         import aiohttp
         from pysaka.credentials import TokenManager
@@ -609,6 +645,8 @@ class SakaCLI:
                         }
                     )
                 return members
+        except (ApiError, AuthError):
+            raise  # not "no members": the caller says what happened
         except Exception as e:
             if logger:
                 logger.warning(f"Failed to fetch members: {e}")
@@ -620,6 +658,12 @@ class SakaCLI:
         Args:
             member_ids: List of member IDs to backup. If None, backup all members.
             members_cache: Pre-fetched member dict from interactive wizard to avoid duplicate fetch.
+
+        Returns:
+            False when something was left out (the member list, part of a
+            member's blog or a post could not be read, or a post could not be
+            saved), True otherwise. A post removed from the site is reported but
+            does not count.
         """
         import aiohttp
         from pysaka.blog import get_scraper
@@ -637,7 +681,15 @@ class SakaCLI:
                 members = members_cache
             else:
                 logger.info(get_string("blog_fetching_members"))
-                members = await scraper.get_members()
+                try:
+                    members = await scraper.get_members()
+                except BlogListError as e:
+                    logger.error(
+                        get_string("blog_members_unavailable"),
+                        reason=e.reason,
+                        status=e.status_code,
+                    )
+                    return False
 
             target_ids = member_ids if member_ids else list(members.keys())
 
@@ -646,6 +698,9 @@ class SakaCLI:
             logger.info(get_string("blog_scanning"))
             all_tasks = []  # List of (entry, member_id, member_name)
             member_counts = {}  # Track post count per member for progress display
+            incomplete: list[str] = []  # Members whose list stopped early
+            unread_posts: list[int] = []  # Per member: posts that could not be read
+            gone_posts: list[int] = []  # Per member: listed but no longer there
 
             scan_sem = asyncio.Semaphore(20)  # 20 concurrent member scans
 
@@ -654,9 +709,35 @@ class SakaCLI:
                 async with scan_sem:
                     member_entries = []
                     post_count = 0
-                    async for entry in scraper.get_blogs(m_id):
-                        member_entries.append((entry, m_id, m_name))
-                        post_count += 1
+                    skipped: list[SkippedPost] = []
+                    try:
+                        async for entry in scraper.get_blogs(m_id, skipped=skipped):
+                            member_entries.append((entry, m_id, m_name))
+                            post_count += 1
+                    except BlogListError as e:
+                        # Keep what was read; the other members go on.
+                        incomplete.append(m_name)
+                        logger.warning(
+                            get_string("blog_member_incomplete").format(m_name),
+                            member_id=m_id,
+                            reason=e.reason,
+                            status=e.status_code,
+                            found=post_count,
+                        )
+                    gone = sum(1 for post in skipped if post.reason == "gone")
+                    unread = len(skipped) - gone
+                    if unread:
+                        unread_posts.append(unread)
+                        logger.warning(
+                            get_string("blog_posts_unread").format(unread, m_name),
+                            member_id=m_id,
+                        )
+                    if gone:  # removed from the site: not a failure of this run
+                        gone_posts.append(gone)
+                        logger.info(
+                            get_string("blog_posts_gone").format(gone, m_name),
+                            member_id=m_id,
+                        )
                     member_counts[m_id] = post_count
                     pbar.update(1)
                     return member_entries
@@ -681,8 +762,11 @@ class SakaCLI:
                     all_tasks.extend(member_entries)
 
             if not all_tasks:
-                logger.warning(get_string("blog_no_blogs"))
-                return
+                if self._log_left_out(blogs=incomplete, posts=sum(unread_posts)):
+                    return False
+                if not gone_posts:  # otherwise there were posts, reported above
+                    logger.warning(get_string("blog_no_blogs"))
+                return True
 
             logger.info(get_string("blog_downloading"))
             logger.info(get_string("blog_found_posts").format(len(all_tasks)))
@@ -690,12 +774,23 @@ class SakaCLI:
             # Phase 2: Parallel download with Semaphore
             dl_sem = asyncio.Semaphore(20)  # 20 concurrent downloads
 
+            unsaved: list[str] = []  # Ids of the posts that could not be saved
+
             async def download_task(task_data, pbar):
                 entry, m_id, m_name = task_data
                 async with dl_sem:
-                    await self._save_blog_html(
-                        session, entry, m_id, m_name, display_name
-                    )
+                    try:
+                        await self._save_blog_html(
+                            session, entry, m_id, m_name, display_name
+                        )
+                    except Exception as e:  # cancellation is not an Exception
+                        # One bad post must not end the others' download.
+                        unsaved.append(entry.id)
+                        logger.warning(
+                            "blog_post_save_failed",
+                            post_id=entry.id,
+                            error_type=type(e).__name__,
+                        )
                     pbar.update(1)
 
             with tqdm(
@@ -704,6 +799,32 @@ class SakaCLI:
                 unit="post",
             ) as dl_pbar:
                 await asyncio.gather(*[download_task(t, dl_pbar) for t in all_tasks])
+
+            return not self._log_left_out(
+                blogs=incomplete, posts=sum(unread_posts), unsaved=len(unsaved)
+            )
+
+    @staticmethod
+    def _log_left_out(rooms=(), blogs=(), posts=0, failed_files=0, unsaved=0) -> bool:
+        """Print the closing summary of what this run left out.
+
+        Returns:
+            True when something was left out (and printed), False otherwise.
+        """
+        if not (rooms or blogs or posts or failed_files or unsaved):
+            return False
+        logger.warning(get_string("run_done_partial"))
+        if rooms:
+            logger.warning(get_string("run_left_rooms").format(", ".join(rooms)))
+        if blogs:
+            logger.warning(get_string("run_left_blogs").format(", ".join(blogs)))
+        if posts:
+            logger.warning(get_string("run_left_posts").format(posts))
+        if unsaved:
+            logger.warning(get_string("run_left_unsaved").format(unsaved))
+        if failed_files:
+            logger.warning(get_string("run_left_files_failed").format(failed_files))
+        return True
 
     async def _save_blog_html(
         self, session, entry, member_id: str, member_name: str, display_name: str
@@ -725,7 +846,11 @@ class SakaCLI:
         ).strip()
         if not safe_name:
             safe_name = f"member_{member_id}"
-        date_str = entry.published_at.strftime("%Y%m%d")
+        date_str = (
+            entry.published_at.strftime("%Y%m%d")
+            if entry.published_at
+            else UNDATED_BLOG_DATE
+        )
         dir_name = f"{date_str}_{entry.id}"
 
         base_dir = self.output_dir / display_name / "blogs" / safe_name / dir_name
@@ -757,6 +882,13 @@ class SakaCLI:
                     if logger:
                         logger.warning(f"Failed to download image {img_url}: {e}")
 
+        # A post without a date gets no date line at all.
+        date_line = (
+            f'<div class="date">{entry.published_at.strftime("%Y-%m-%d %H:%M")}</div>\n'
+            if entry.published_at
+            else ""
+        )
+
         # Generate HTML for viewing
         full_html = f"""<!DOCTYPE html>
 <html>
@@ -772,8 +904,7 @@ h1 {{ margin-bottom: 0.5em; }}
 </head>
 <body>
 <h1>{entry.title}</h1>
-<div class="date">{entry.published_at.strftime("%Y-%m-%d %H:%M")}</div>
-<hr>
+{date_line}<hr>
 {content}
 </body>
 </html>"""
@@ -804,7 +935,11 @@ h1 {{ margin-bottom: 0.5em; }}
         ).strip()
         if not safe_name:
             safe_name = f"member_{member_id}"
-        date_str = entry.published_at.strftime("%Y%m%d")
+        date_str = (
+            entry.published_at.strftime("%Y%m%d")
+            if entry.published_at
+            else UNDATED_BLOG_DATE
+        )
         dir_name = f"{date_str}_{entry.id}"
 
         base_dir = self.output_dir / display_name / "blogs" / safe_name / dir_name
@@ -855,7 +990,9 @@ h1 {{ margin-bottom: 0.5em; }}
                 "member_id": member_id,
                 "member_name": member_name,
                 "title": entry.title,
-                "published_at": entry.published_at.isoformat(),
+                "published_at": (
+                    entry.published_at.isoformat() if entry.published_at else None
+                ),
                 "url": entry.url,
                 "tags": [],
             },
@@ -878,6 +1015,7 @@ h1 {{ margin-bottom: 0.5em; }}
         scan_sem: asyncio.Semaphore,
         pbar,
         rate_limited: Optional[asyncio.Event] = None,
+        partial: Optional[list] = None,
     ) -> bool:
         """Phase 2 for one room, with the run's 429 circuit breaker.
 
@@ -889,6 +1027,9 @@ h1 {{ margin-bottom: 0.5em; }}
             rate_limited: Per-run flag shared by all rooms; a private one when
                 omitted. Once set, rooms that have not started their timeline
                 fetch are deferred.
+            partial: Receives ``gid`` when a scanned room is synced but not
+                complete: without its extra authors (``extra_room_members``
+                failed), or ``room_archive_complete`` is false.
 
         Returns:
             True when the room was deferred (nothing fetched or synced, no
@@ -906,6 +1047,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 scan_sem,
                 pbar,
                 rate_limited,
+                partial,
             )
         except RateLimitedError as e:
             self._trip_rate_limit(rate_limited, gid, e)
@@ -932,6 +1074,7 @@ h1 {{ margin-bottom: 0.5em; }}
         scan_sem: asyncio.Semaphore,
         pbar,
         rate_limited: asyncio.Event,
+        partial: Optional[list] = None,
     ) -> bool:
         """Phase 2 for one room: fetch its timeline once, then sync every author.
 
@@ -960,6 +1103,7 @@ h1 {{ margin-bottom: 0.5em; }}
             scan_sem: Limits full-history scans to one room at a time.
             pbar: Progress bar; its total grows by the number of extra authors.
             rate_limited: Per-run 429 flag, see ``_sync_room``.
+            partial: See ``_sync_room``.
 
         Returns:
             True when the room was deferred, False when it was synced.
@@ -1041,6 +1185,8 @@ h1 {{ margin-bottom: 0.5em; }}
             # Scanning: keep syncing the listed members. The scan flag stays
             # unset because the archive is incomplete without the other authors.
             extra = []
+            if partial is not None:
+                partial.append(gid)
         if extra:
             logger.info(
                 "room_extra_members_found",
@@ -1086,6 +1232,8 @@ h1 {{ margin-bottom: 0.5em; }}
                 marked = False
         else:
             logger.warning("room_scan_incomplete", group_id=gid)
+            if partial is not None:
+                partial.append(gid)
         logger.info(
             "room_scan_finished",
             group_id=gid,
@@ -1097,7 +1245,7 @@ h1 {{ margin-bottom: 0.5em; }}
         )
         return False
 
-    async def _sync_rooms(self, session, tasks: list, media_queue: list) -> None:
+    async def _sync_rooms(self, session, tasks: list, media_queue: list) -> list:
         """Phase 2 for every room, at most 5 rooms at a time.
 
         Every room runs to the end even when another fails, so no writer is
@@ -1119,6 +1267,10 @@ h1 {{ margin-bottom: 0.5em; }}
             tasks: ``{"group", "member"}`` tasks, one per listed member.
             media_queue: Collects media downloads for Phase 3.
 
+        Returns:
+            Sorted ids of the rooms not fully synced: failed, deferred, or
+            scanned but incomplete.
+
         Raises:
             AuthError: A room hit an auth error (raised after all rooms end).
             Exception: The first room error, when every room failed.
@@ -1132,6 +1284,7 @@ h1 {{ margin-bottom: 0.5em; }}
             raise RuntimeError("SyncManager is not initialised")
         rate_limited = asyncio.Event()
         deferred_gids: list[int] = []
+        partial_gids: list[int] = []
 
         sem = asyncio.Semaphore(5)
         # Full-history scans are slow and rate-limited: one room at a time.
@@ -1156,6 +1309,7 @@ h1 {{ margin-bottom: 0.5em; }}
                     scan_sem,
                     pbar,
                     rate_limited,
+                    partial_gids,
                 ):
                     deferred_gids.append(gid)
 
@@ -1211,6 +1365,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 group_ids=failed_gids,
                 total=len(results),
             )
+        return sorted({*failed_gids, *deferred_gids, *partial_gids})
 
     async def run(
         self,
@@ -1220,9 +1375,16 @@ h1 {{ margin-bottom: 0.5em; }}
         mode="message",
         blog_members_cache=None,
     ):
+        """Back up messages or blogs.
+
+        Returns:
+            False when the backup could not start, failed or left something
+            out; True when it is complete; None when there were no groups.
+        """
         if mode == "blog":
-            await self.run_blog_backup(member_ids, members_cache=blog_members_cache)
-            return
+            return await self.run_blog_backup(
+                member_ids, members_cache=blog_members_cache
+            )
 
         from pysaka.credentials import TokenManager
 
@@ -1235,7 +1397,7 @@ h1 {{ margin-bottom: 0.5em; }}
         except Exception as e:
             logger.error(get_string("error_secure_storage").format(e))
             logger.error(get_string("error_keyring_required"))
-            return
+            return False
 
         if not token_data or not token_data.get("access_token"):
             logger.info(get_string("run_no_config"))
@@ -1245,7 +1407,7 @@ h1 {{ margin-bottom: 0.5em; }}
             token_data = tm.load_session(self.group.value)
             if not token_data or not token_data.get("access_token"):
                 logger.error(get_string("run_setup_fail"))
-                return
+                return False
 
         logger.info(get_string("run_init"))
         try:
@@ -1277,7 +1439,7 @@ h1 {{ margin-bottom: 0.5em; }}
 
                     if not token_data or not token_data.get("access_token"):
                         logger.error(get_string("run_setup_fail"))
-                        return
+                        return False
 
                     self.client = Client(
                         group=self.group,
@@ -1302,7 +1464,7 @@ h1 {{ margin-bottom: 0.5em; }}
 
                         if not token_data or not token_data.get("access_token"):
                             logger.error(get_string("run_setup_fail"))
-                            return
+                            return False
 
                         self.client = Client(
                             group=self.group,
@@ -1319,7 +1481,7 @@ h1 {{ margin-bottom: 0.5em; }}
                             session, "/groups", {"organization_id": 1}
                         ):
                             logger.error(get_string("run_auth_fail_post_setup"))
-                            return
+                            return False
                         else:
                             logger.info(get_string("run_auth_verified"))
 
@@ -1364,12 +1526,28 @@ h1 {{ margin-bottom: 0.5em; }}
                 tasks = []
 
                 # Fetch members for all groups in parallel
+                # A refused room is left out; the others go on.
+                refused_rooms = {}  # room id -> error
+
                 async def fetch_group_members(group):
-                    return group, await self.client.get_members(session, group["id"])
+                    try:
+                        members = await self.client.get_members(session, group["id"])
+                    except ApiError as e:
+                        logger.warning(
+                            "group_members_failed",
+                            group_id=group["id"],
+                            error_type=type(e).__name__,
+                            status=e.status_code,
+                        )
+                        refused_rooms[group["id"]] = e
+                        members = []
+                    return group, members
 
                 group_results = await asyncio.gather(
                     *[fetch_group_members(g) for g in target_groups]
                 )
+                if len(refused_rooms) == len(target_groups):
+                    raise next(iter(refused_rooms.values()))  # nothing to back up
 
                 target_str_ids = (
                     set(str(mid) for mid in member_ids) if member_ids else None
@@ -1394,9 +1572,16 @@ h1 {{ margin-bottom: 0.5em; }}
                 logger.info(get_string("run_phase_2"))
                 media_queue = []
 
-                await self._sync_rooms(session, tasks, media_queue)
+                left_gids = await self._sync_rooms(session, tasks, media_queue)
 
                 # Phase 3: Media
+                failed_files = 0
+
+                def count_failed(ok):
+                    nonlocal failed_files
+                    if not ok:
+                        failed_files += 1
+
                 if media_queue:
                     logger.info(
                         get_string("run_phase_3").format(len(media_queue)).strip()
@@ -1407,16 +1592,39 @@ h1 {{ margin-bottom: 0.5em; }}
                             chunk = media_queue[i : i + chunk_size]
 
                             await self.manager.process_media_queue(
-                                session, chunk, concurrency=5
+                                session,
+                                chunk,
+                                concurrency=5,
+                                item_callback=count_failed,
                             )
                             pbar.update(len(chunk))
 
-                logger.info(get_string("run_done").strip())
+                # Files the SDK stopped asking for, mostly in earlier runs. A lasting
+                # state, not a failure: a file given up in this run is already counted
+                # in failed_files.
+                gone = await asyncio.to_thread(self.manager.given_up_media)
+
+                names = {g["id"]: g.get("name", str(g["id"])) for g in target_groups}
+                left = {*refused_rooms, *left_gids}
+                complete = not self._log_left_out(
+                    rooms=[names[gid] for gid in sorted(left)],
+                    failed_files=failed_files,
+                )
+                if complete:
+                    logger.info(get_string("run_done").strip())
+                if gone:
+                    logger.info(
+                        get_string("run_files_given_up").format(
+                            len(gone), self.output_dir.absolute() / "sync_state.json"
+                        )
+                    )
                 logger.info(get_string("run_output").format(self.output_dir.absolute()))
+                return complete
 
         except Exception as e:
             logger.error(get_string("run_error").format(e))
             logger.debug(traceback.format_exc())
+            return False
 
 
 def get_parser():
@@ -1532,11 +1740,18 @@ def main():
         for m in args.members:
             member_ids.extend(parse_int_list(m))
 
+    exit_code = None
+
     # Interactive Mode overrides
     # Enable if explicitly requested OR implicitly if no service specified (and not cleanup)
     if args.interactive or (not args.service and not args.cleanup):
         cli_dummy = SakaCLI()  # Temp instance to run wizard
         wizard_config = cli_dummy.run_interactive_wizard(force_lang=bool(args.lang))
+
+        if wizard_config.get("_failed"):  # already reported; nothing to run
+            if args.interactive and sys.platform == "win32":
+                input(get_string("interactive_exit"))
+            return 1
 
         service_str = wizard_config.get("service", service_str)
         output_dir = wizard_config.get("output_dir", output_dir)
@@ -1579,10 +1794,10 @@ def main():
 
     # Check ToS before proceeding to ANY operation that accesses the service
     if not cli.check_tos():
-        return
+        return 1  # nothing was backed up
 
     try:
-        asyncio.run(
+        complete = asyncio.run(
             cli.run(
                 group_ids=group_ids if group_ids else None,
                 member_ids=member_ids if member_ids else None,
@@ -1591,14 +1806,18 @@ def main():
                 blog_members_cache=blog_members_cache,
             )
         )
+        if complete is False:
+            exit_code = 1
     except KeyboardInterrupt:
         logger.warning(get_string("run_interrupted"))
     except Exception as e:
         logger.critical(get_string("run_fatal").format(e))
         logger.debug(traceback.format_exc())
+        exit_code = 1
 
     if args.interactive and sys.platform == "win32":
         input(get_string("interactive_exit"))
+    return exit_code
 
 
 if __name__ == "__main__":
