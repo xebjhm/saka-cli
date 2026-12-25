@@ -1,0 +1,116 @@
+"""Keep the suite away from the developer's own files and keyring.
+
+Two layers, both active for every test:
+
+1. ``isolated_home`` points the home folder, and so pysaka's per-user data
+   folder, at a fresh temporary folder, and replaces ``TokenManager`` so the OS
+   keyring is never opened.
+2. An audit hook refuses every open, listing or change under the real data
+   folders before it happens. ``guard_real_user_data`` then fails the test, even
+   if the code under test swallowed the refusal.
+"""
+
+import os
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+
+def _norm(path) -> str:
+    return os.path.normcase(os.path.abspath(os.fsdecode(path)))
+
+
+def _real_data_dirs() -> tuple:
+    """The developer's data folders, read before any test changes the home."""
+    home = Path.home()
+    candidates = [
+        home / ".local" / "share" / "pysaka",
+        home / "Library" / "Application Support" / "pysaka",
+        home / "AppData" / "Roaming" / "pysaka",
+        # The plaintext keyring fallback (keyrings.alt).
+        home / ".local" / "share" / "python_keyring",
+    ]
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        candidates.append(Path(xdg) / "python_keyring")
+    # Both the path as written and its symlink target.
+    return tuple({_norm(p) for c in candidates for p in (c, c.resolve())})
+
+
+REAL_DATA_DIRS = _real_data_dirs()
+
+# Audit events whose leading arguments are paths, with how many of them.
+_PATH_EVENTS = {
+    "open": 1,
+    "os.chmod": 1,
+    "os.chown": 1,
+    "os.link": 2,
+    "os.listdir": 1,
+    "os.mkdir": 1,
+    "os.remove": 1,
+    "os.rename": 2,
+    "os.rmdir": 1,
+    "os.scandir": 1,
+    "os.symlink": 2,
+    "os.truncate": 1,
+    "os.utime": 1,
+    "shutil.rmtree": 1,
+}
+
+_violations: list = []
+
+
+class RealUserDataAccess(BaseException):
+    """Not an ``Exception``, so ``except Exception`` cannot swallow it."""
+
+
+def _refuse_real_user_data(event: str, args: tuple) -> None:
+    count = _PATH_EVENTS.get(event)
+    if count is None:
+        return
+    for arg in args[:count]:
+        if not isinstance(arg, (str, bytes, os.PathLike)):
+            continue  # a file descriptor, or no path
+        path = _norm(arg)
+        for root in REAL_DATA_DIRS:
+            if path == root or path.startswith(root + os.sep):
+                _violations.append(f"{event}: {path}")
+                raise RealUserDataAccess(f"{event} on the real user data: {path}")
+
+
+# An audit hook cannot be removed, so it is installed once, at collection.
+sys.addaudithook(_refuse_real_user_data)
+
+
+@pytest.fixture(autouse=True)
+def guard_real_user_data():
+    """Fail a test that tried to touch a real data folder.
+
+    Yields the list of refused operations.
+    """
+    _violations.clear()
+    yield _violations
+    if _violations:
+        pytest.fail(
+            "test touched the real user data folder:\n" + "\n".join(_violations)
+        )
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path_factory, monkeypatch):
+    """A temporary home folder and an empty, fake credential store."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))  # Path.home() on POSIX
+    monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows
+    monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
+
+    token_manager = MagicMock(name="TokenManager")
+    token_manager.return_value.load_session.return_value = None
+    monkeypatch.setattr("pysaka.credentials.TokenManager", token_manager)
+    return home

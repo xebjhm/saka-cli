@@ -85,7 +85,8 @@ async def test_hako_cli_run_secure():
 
 
 @pytest.mark.asyncio
-async def test_hako_cli_cleanup_secure():
+async def test_hako_cli_cleanup_secure(isolated_home):
+    """Runs the real config deletion, so it needs the temporary home."""
     from saka_cli.cli import SakaCLI
     from pysaka import Group
 
