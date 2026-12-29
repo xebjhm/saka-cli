@@ -5,7 +5,7 @@
                   [-i] [--include-offline] [-g GROUP] [-m [MEMBERS ...]]
                   [--cleanup] [--lang {en,ja,zh-TW,zh-CN,yue}] [-v] [--blog]
   
-  pysaka CLI - Sakamichi Series Media Scraper
+  saka-cli - back up Sakamichi Series messages and official blogs
   
   options:
     -h, --help            show this help message and exit

@@ -202,6 +202,29 @@ async def test_rooms_with_a_member_who_never_wrote_are_paced(tmp_path):
     assert get_string("run_paced_read") in events
 
 
+@time_machine.travel(datetime(2026, 1, 5, tzinfo=timezone.utc))
+async def test_paced_read_planned_at_the_second_try_is_paced(tmp_path, monkeypatch):
+    client = TwoRooms({1: [message(1, 10, 5)]})  # not scanned yet: read in full
+    plan = SakaCLI._plan_room_read
+    tries = []
+
+    async def failing_once(self, *args):
+        tries.append(args)
+        if len(tries) == 1:
+            raise OSError("busy")
+        return await plan(self, *args)
+
+    monkeypatch.setattr(SakaCLI, "_plan_room_read", failing_once)
+    result, events = await back_up(tmp_path / "out", Group.HINATAZAKA46, client)
+
+    assert result is True
+    assert len(tries) == 2
+    in_full = {"since_ts": None, "page_delay": 0}
+    assert client.reads == [(1, SCAN_TIMELINE_INTERVAL, in_full)]
+    assert client.timeline_min_interval == 0.0  # reset after the run
+    assert get_string("run_paced_read") in events
+
+
 @pytest.mark.parametrize(
     "timestamp, expected",
     [

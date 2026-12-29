@@ -248,6 +248,51 @@ async def test_rooms_deferred_by_rate_limit_are_named(tmp_path):
     client.get_messages.assert_awaited_once()  # the second room never fetched
     assert result is False
     assert get_string("run_left_rooms").format("部屋いち 🌸, 部屋に") in events(logs)
+    assert events(logs).count(get_string("run_rate_limited")) == 1
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_in_the_only_room_is_said_instead_of_an_error(tmp_path):
+    client = make_client()
+    client.get_groups = AsyncMock(return_value=ROOMS[:1])
+    client.get_messages = AsyncMock(side_effect=RateLimitedError("slow down"))
+
+    result, logs = await run_messages(tmp_path, client, make_manager(client))
+
+    assert result is False
+    assert events(logs).count(get_string("run_rate_limited")) == 1
+    error = get_string("run_error").format("")
+    assert not any(e.startswith(error) for e in events(logs))
+    assert done() not in events(logs)
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_at_a_member_list_is_said_in_the_closing_lines(tmp_path):
+    client = make_client()
+    get_members = client.get_members
+
+    async def limited_for_1(session, gid):
+        if gid == 1:
+            raise RateLimitedError("slow down")
+        return await get_members(session, gid)
+
+    client.get_members = limited_for_1
+
+    result, logs = await run_messages(tmp_path, client, make_manager(client))
+
+    assert result is False
+    assert get_string("run_left_rooms").format("部屋いち 🌸") in events(logs)
+    assert events(logs).count(get_string("run_rate_limited")) == 1
+
+
+@pytest.mark.asyncio
+async def test_other_refusals_are_not_called_a_pause(tmp_path):
+    client = make_client(refused_timelines=(1,))
+
+    result, logs = await run_messages(tmp_path, client, make_manager(client))
+
+    assert result is False
+    assert get_string("run_rate_limited") not in events(logs)
 
 
 # --- blogs -------------------------------------------------------------------
@@ -276,14 +321,16 @@ class FakeScraper:
             raise BlogListError("Blog list page 1 failed: HTTP 503", 503)
 
 
-async def run_blogs(tmp_path, scraper, members_cache):
+async def run_blogs(tmp_path, scraper, members_cache, member_ids=None):
     cli = SakaCLI(output_dir=str(tmp_path), group=Group.HINATAZAKA46)
     cli._save_blog_html = AsyncMock()
     with (
         patch("pysaka.blog.get_scraper", return_value=scraper),
         capture_logs() as logs,
     ):
-        result = await cli.run(mode="blog", blog_members_cache=members_cache)
+        result = await cli.run(
+            mode="blog", member_ids=member_ids, blog_members_cache=members_cache
+        )
     saved = sorted(c.args[1] for c in cli._save_blog_html.await_args_list)
     return result, saved, logs
 
@@ -358,6 +405,75 @@ async def test_removed_posts_are_said_but_are_not_a_failure(tmp_path):
     assert get_string("blog_posts_gone").format(2, "名前よん") in events(logs)
     assert get_string("blog_no_blogs") not in events(logs)
     assert get_string("run_done_partial") not in events(logs)
+
+
+class Blogs:
+    """The posts of each member id; no other id has a blog."""
+
+    def __init__(self, posts: dict):
+        self.posts = posts
+
+    async def get_blogs(self, member_id, skipped=None):
+        for entry in self.posts.get(member_id, []):
+            yield entry
+
+
+def not_found(logs) -> list:
+    line = get_string("run_left_blog_ids_not_found").format("")
+    return [e.removeprefix(line) for e in events(logs) if e.startswith(line)]
+
+
+@pytest.mark.parametrize(
+    "asked, saved_posts, named",
+    [
+        ([1, 99], ["post-1"], "99"),
+        ([99], [], "99"),
+        ([100, 1, 99], ["post-1"], "99, 100"),
+    ],
+    ids=["next-to-a-valid-one", "alone", "two"],
+)
+@pytest.mark.asyncio
+async def test_id_without_a_blog_is_named(tmp_path, asked, saved_posts, named):
+    result, saved, logs = await run_blogs(
+        tmp_path, Blogs({"1": ["post-1"]}), {"1": "名前いち"}, asked
+    )
+
+    assert result is False  # main() turns this into exit code 1
+    assert saved == saved_posts
+    assert not_found(logs) == [named]
+    assert get_string("blog_no_blogs") not in events(logs)
+    assert done() not in events(logs)
+
+
+@pytest.mark.asyncio
+async def test_id_outside_the_list_with_posts_is_backed_up(tmp_path):
+    result, saved, logs = await run_blogs(
+        tmp_path, Blogs({"50": ["post-50"]}), {"1": "名前いち"}, [50]
+    )
+
+    assert result is True
+    assert saved == ["post-50"]
+    assert not_found(logs) == []
+
+
+@pytest.mark.asyncio
+async def test_listed_member_without_posts_is_not_called_not_found(tmp_path):
+    result, _, logs = await run_blogs(tmp_path, Blogs({}), {"1": "名前いち"}, [1])
+
+    assert result is True
+    assert not_found(logs) == []
+    assert get_string("blog_no_blogs") in events(logs)
+
+
+@pytest.mark.asyncio
+async def test_unlisted_id_whose_blog_could_not_be_read_is_named_once(tmp_path):
+    result, _, logs = await run_blogs(
+        tmp_path, FakeScraper(broken=("99",)), {"1": "名前いち"}, [99]
+    )
+
+    assert result is False
+    assert get_string("run_left_blogs").format("Member_99") in events(logs)
+    assert not_found(logs) == []
 
 
 # --- saving posts ------------------------------------------------------------

@@ -1,10 +1,13 @@
-"""The suite must never reach the developer's own files (see conftest.py).
+"""The suite must reach neither the developer's own files nor the network.
+
+See conftest.py.
 
 Every test here asks for a conftest fixture, so without the isolation it errors
 before it runs any code.
 """
 
 import os
+import socket
 from unittest.mock import patch
 
 import pytest
@@ -53,3 +56,35 @@ def test_browser_channel_of_one_test_does_not_reach_the_next(run):
     SakaCLI(group=Group.NOGIZAKA46)._make_client({}, {}, None)
 
     assert os.environ["PYSAKA_BROWSER_CHANNEL"] == "chrome"
+
+
+@pytest.mark.parametrize("host", ["192.0.2.1", "2001:db8::1", "service.invalid"])
+def test_guard_refuses_and_records_a_connection_to_another_computer(
+    guard_network, host
+):
+    from conftest import NetworkAccess
+
+    # Reserved addresses and a reserved name: harmless even if the guard were broken.
+    with pytest.raises(NetworkAccess):
+        socket.create_connection((host, 443), timeout=0.1)
+
+    assert len(guard_network) == 1
+    guard_network.clear()  # expected here, so do not fail this test
+
+
+def test_guard_refuses_a_connection_without_a_name_lookup(guard_network):
+    from conftest import NetworkAccess
+
+    with socket.socket() as probe, pytest.raises(NetworkAccess):
+        probe.settimeout(0.1)
+        probe.connect(("192.0.2.1", 443))
+
+    assert guard_network == ["socket.connect: 192.0.2.1"]
+    guard_network.clear()  # expected here, so do not fail this test
+
+
+def test_guard_allows_this_computer(guard_network):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        socket.create_connection(server.getsockname(), timeout=5).close()
+
+    assert guard_network == []

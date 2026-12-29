@@ -12,8 +12,9 @@ import traceback
 import sys
 import structlog
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, NamedTuple, Optional
+from urllib.parse import urlsplit
 from tqdm import tqdm
 from datetime import datetime, timedelta, timezone
 import locale
@@ -47,7 +48,8 @@ logger = structlog.get_logger()
 SCAN_TIMELINE_INTERVAL = 3.0
 
 # A room is read from this many seconds before its oldest cursor, for messages that
-# become visible a little after a newer one was already fetched.
+# become visible a little after a newer one was already saved. Every row read is
+# merged into its author's file, also one older than her own cursor.
 SYNC_OVERLAP_SECONDS = 300
 
 # A window that starts longer ago than this may take as many requests as a whole
@@ -360,12 +362,14 @@ def _signin_stores() -> tuple[list, bool]:
     """The keyrings a sign-in can be in, the plaintext one of ``keyrings.alt`` first.
 
     The plaintext one is listed only when its file exists: the SDK's test of a
-    keyring would create the file.
+    keyring would create the file. The keyring that refuses everything (what is in
+    use where none works) is never listed: nothing can be in it.
 
     Returns:
         The keyrings, and whether the system keyring could not be opened.
     """
     import keyring
+    from keyring.backends import fail
 
     stores: list = []
     system: Any = None
@@ -389,6 +393,9 @@ def _signin_stores() -> tuple[list, bool]:
             logger.debug("cleanup_plaintext_store_empty")
         if isinstance(system, PlaintextKeyring):  # what keyring uses without another
             system = None
+    if isinstance(system, fail.Keyring):
+        logger.debug("cleanup_no_system_keyring")
+        system = None
     if system is not None:
         stores.append(system)
     return stores, failed
@@ -587,6 +594,7 @@ class SakaCLI:
         self.config_file = _settings_folder() / f"config_{group.value}.json"
         self.client: Optional[Client] = None
         self.manager = None
+        self.met_rate_limit = False  # whether this run was answered with a 429
 
     def load_config(self) -> dict:
         """The settings of this service. Raises ``SettingsError``."""
@@ -1218,6 +1226,7 @@ class SakaCLI:
         Returns:
             False when something was left out (the member list, part of a
             member's blog or a post could not be read, a post could not be saved,
+            no blog belongs to an ID of ``member_ids``,
             or a picture of a saved post has no file), True otherwise. A post or a
             picture removed from the site is reported but does not count.
         """
@@ -1254,6 +1263,7 @@ class SakaCLI:
             incomplete: list[str] = []  # Members whose list stopped early
             unread_posts: list[int] = []  # Per member: posts that could not be read
             gone_posts: list[int] = []  # Per member: listed but no longer there
+            unknown_ids: set[str] = set()  # In no member list and without any post
 
             scan_sem = asyncio.Semaphore(20)  # 20 concurrent member scans
 
@@ -1262,6 +1272,7 @@ class SakaCLI:
                 async with scan_sem:
                     member_entries = []
                     post_count = 0
+                    cut_short = False
                     skipped: list[SkippedPost] = []
                     try:
                         async for entry in scraper.get_blogs(m_id, skipped=skipped):
@@ -1269,6 +1280,7 @@ class SakaCLI:
                             post_count += 1
                     except BlogListError as e:
                         # Keep what was read; the other members go on.
+                        cut_short = True
                         incomplete.append(m_name)
                         logger.warning(
                             get_string("blog_member_incomplete").format(m_name),
@@ -1291,6 +1303,8 @@ class SakaCLI:
                             get_string("blog_posts_gone").format(gone, m_name),
                             member_id=m_id,
                         )
+                    if not (m_id in members or post_count or skipped or cut_short):
+                        unknown_ids.add(m_id)
                     member_counts[m_id] = post_count
                     pbar.update(1)
                     return member_entries
@@ -1314,8 +1328,16 @@ class SakaCLI:
                 for member_entries in results:
                     all_tasks.extend(member_entries)
 
+            not_found = sorted(unknown_ids, key=lambda m_id: (len(m_id), m_id))
+            if not_found:
+                logger.warning("requested_blogs_not_found", member_ids=not_found)
+
             if not all_tasks:
-                if self._log_left_out(blogs=incomplete, posts=sum(unread_posts)):
+                if self._log_left_out(
+                    blogs=incomplete,
+                    posts=sum(unread_posts),
+                    blog_ids_not_found=not_found,
+                ):
                     return False
                 if not gone_posts:  # otherwise there were posts, reported above
                     logger.warning(get_string("blog_no_blogs"))
@@ -1366,6 +1388,7 @@ class SakaCLI:
                 posts=sum(unread_posts),
                 unsaved=len(unsaved),
                 pictures=missing_pictures,
+                blog_ids_not_found=not_found,
             )
             if gone_pictures:  # as with a post removed from the site
                 logger.info(
@@ -1386,6 +1409,8 @@ class SakaCLI:
         members_not_found=(),
         no_members=(),
         pictures=0,
+        blog_ids_not_found=(),
+        rate_limited=False,
     ) -> bool:
         """Print the closing summary of what this run left out.
 
@@ -1401,6 +1426,8 @@ class SakaCLI:
             members_not_found: Ids of the members asked for that no room lists.
             no_members: Names of the open rooms whose member list came back empty.
             pictures: Number of blog pictures that have no saved file.
+            blog_ids_not_found: Ids asked for that no blog on the site belongs to.
+            rate_limited: Whether the service answered 429 in this run.
 
         Returns:
             True when something was left out (and printed), False otherwise.
@@ -1417,6 +1444,8 @@ class SakaCLI:
             or members_not_found
             or no_members
             or pictures
+            or blog_ids_not_found
+            or rate_limited
         ):
             return False
         logger.warning(get_string("run_done_partial"))
@@ -1442,6 +1471,12 @@ class SakaCLI:
                     ", ".join(members_not_found)
                 )
             )
+        if blog_ids_not_found:
+            logger.warning(
+                get_string("run_left_blog_ids_not_found").format(
+                    ", ".join(blog_ids_not_found)
+                )
+            )
         if blogs:
             logger.warning(get_string("run_left_blogs").format(", ".join(blogs)))
         if posts:
@@ -1452,6 +1487,8 @@ class SakaCLI:
             logger.warning(get_string("run_left_blog_pictures").format(pictures))
         if failed_files:
             logger.warning(get_string("run_left_files_failed").format(failed_files))
+        if rate_limited:
+            logger.warning(get_string("run_rate_limited"))
         return True
 
     @staticmethod
@@ -1483,6 +1520,21 @@ class SakaCLI:
         except Exception as e:  # the type only: the text can hold a path
             return {"error_type": type(e).__name__}
         return None
+
+    @staticmethod
+    def _picture_name(index: int, url: str) -> str:
+        """File name of a post's picture: ``img_<index>`` and the address's extension.
+
+        Without an extension when the path of the address does not end in a short
+        alphanumeric one.
+        """
+        try:
+            extension = PurePosixPath(urlsplit(url).path).suffix
+        except ValueError:  # an address that cannot be taken apart
+            extension = ""
+        if not re.fullmatch(r"\.[A-Za-z0-9]{1,5}", extension):
+            extension = ""
+        return f"img_{index}{extension}"
 
     async def _save_blog_html(
         self,
@@ -1538,10 +1590,7 @@ class SakaCLI:
             img_dir.mkdir(exist_ok=True)
 
             for idx, img_url in enumerate(entry.images):
-                ext = img_url.split(".")[-1]
-                if "?" in ext:
-                    ext = ext.split("?")[0]
-                img_name = f"img_{idx}.{ext}"
+                img_name = self._picture_name(idx, img_url)
                 img_path = img_dir / img_name
 
                 problem = await self._save_picture(session, img_url, img_path)
@@ -1729,19 +1778,16 @@ h1 {{ margin-bottom: 0.5em; }}
         return start.isoformat().replace("+00:00", "Z")
 
     @staticmethod
-    def _has_rows_to_save(
-        messages: list, member_id: int, cursor: Optional[str]
-    ) -> bool:
+    def _has_rows_to_save(messages: list, member_id: int) -> bool:
         """Whether ``sync_member`` should have stored a row of ``member_id``.
 
         Tells its two meanings of 0 apart: no row of hers in this window, and
         rows that could not be saved (a failed write or folder rename does not
-        raise). Counts what the SDK stores: her rows at or after ``cursor``
-        (None: all) with a usable id, except empty system entries.
+        raise). Counts what the SDK stores: her rows with a usable id, except
+        empty system entries.
         """
         return any(
             author_id(m) == member_id
-            and (cursor is None or (m.get("published_at") or "") >= cursor)
             and as_int_id(m.get("id")) is not None
             and bool(
                 m.get("text")
@@ -1934,7 +1980,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 for m in messages
                 if cursor is None or (m.get("published_at") or "") > cursor
             ]
-            if self._has_rows_to_save(newer, aid, None):
+            if self._has_rows_to_save(newer, aid):
                 authors.append(aid)
         if authors:
             # An unsaved drop loses nothing: it stays in the state in memory, and
@@ -1967,9 +2013,10 @@ h1 {{ margin-bottom: 0.5em; }}
                 fetch are deferred.
             partial: Receives ``gid`` (possibly more than once) when the room is
                 synced but not complete: an author's messages could not be saved,
-                ``room_archive_complete`` was false for the rows read (not checked
-                with ``named_only``), or a scan ran without its extra authors
-                (``extra_room_members`` failed) or could not be marked as done.
+                ``room_archive_complete`` was false for the rows read (with
+                ``named_only``: those of the named members), or a scan ran without
+                its extra authors (``extra_room_members`` failed) or could not be
+                marked as done.
             named_only: See ``_sync_room_body``.
             read: See ``_sync_room_body``.
 
@@ -1998,11 +2045,14 @@ h1 {{ margin-bottom: 0.5em; }}
             self._trip_rate_limit(rate_limited, gid, e)
             raise
 
-    @staticmethod
     def _trip_rate_limit(
-        rate_limited: asyncio.Event, gid: int, error: RateLimitedError
+        self, rate_limited: asyncio.Event, gid: int, error: RateLimitedError
     ) -> None:
-        """Set the per-run 429 flag; log ``sync_rate_limited`` the first time."""
+        """Set the per-run 429 flag, and ``met_rate_limit`` for the closing lines.
+
+        Logs ``sync_rate_limited`` the first time.
+        """
+        self.met_rate_limit = True
         if not rate_limited.is_set():
             rate_limited.set()
             logger.warning(
@@ -2028,8 +2078,9 @@ h1 {{ margin-bottom: 0.5em; }}
         The window is the one of ``_plan_room_read``. A paced read runs under
         ``scan_sem`` with ``page_delay=0``: the pacing comes from
         ``Client.timeline_min_interval``, set by ``_sync_rooms``. Any other read
-        starts at once. In a room whose history has not been scanned yet
-        (``history_scanned``) each author is synced with ``ignore_cursor=True``.
+        starts at once. Every author is synced with ``ignore_cursor=True``: all her
+        rows in the window are merged, also those older than her cursor (one that
+        became visible late), and her cursor never moves back.
 
         If ``rate_limited`` is set before the timeline fetch starts (checked
         again after acquiring ``scan_sem``), the room is deferred: it logs
@@ -2044,11 +2095,13 @@ h1 {{ margin-bottom: 0.5em; }}
         dropped before the next author is synced, so the next run without ``-m``
         reads the whole room, and the other authors go on. If that drop could not
         be saved, the listed members not synced yet are left out
-        (``room_listed_members_not_synced``) and their cursors stay.
+        (``room_listed_members_not_synced``) and their cursors stay. The mark is
+        dropped too when anything stops the listed members' turn after a cursor
+        moved and before all of them were reached; the exception goes on unchanged.
 
-        After a run without ``named_only``, ``room_archive_complete`` tells
-        whether every row read is in the archive: a room not scanned yet is marked
-        scanned only when it is, and an already scanned room logs
+        ``room_archive_complete`` then tells whether every row read (with
+        ``named_only``: every row of the named members) is in the archive. A room
+        being scanned is marked scanned only when it is; any other one logs
         ``room_archive_incomplete`` when it is not.
 
         Args:
@@ -2175,8 +2228,6 @@ h1 {{ margin-bottom: 0.5em; }}
             async def on_progress(date_str, count):
                 pbar.set_postfix_str(f"Latest: {member['name']} ({count})")
 
-            # Read first: sync_member moves it.
-            cursor = None if scan else manager.get_last_ts(gid, member["id"])
             count = await manager.sync_member(
                 session,
                 group,
@@ -2184,12 +2235,10 @@ h1 {{ margin-bottom: 0.5em; }}
                 media_queue,
                 progress_callback=on_progress,
                 prefetched_messages=all_messages,
-                ignore_cursor=scan,
+                ignore_cursor=True,
             )
             pbar.update(1)
-            if count != 0 or not self._has_rows_to_save(
-                all_messages, member["id"], cursor
-            ):
+            if count != 0 or not self._has_rows_to_save(all_messages, member["id"]):
                 return True
             logger.warning(
                 "member_messages_not_saved", group_id=gid, member_id=member["id"]
@@ -2208,10 +2257,22 @@ h1 {{ margin-bottom: 0.5em; }}
         # A listed member's unsaved rows need the same: her own cursor stays, but it
         # counts for nothing once she leaves the member list.
         left = list(api_members)
-        while left and read_again:
-            member = left.pop(0)
-            if not await sync_author(member):
-                read_again = self._drop_scan_mark(gid, [member["id"]])
+        cursors = {m["id"]: manager.get_last_ts(gid, m["id"]) for m in left}
+        try:
+            while left and read_again:
+                member = left[0]
+                saved = await sync_author(member)
+                del left[0]
+                if not saved:
+                    read_again = self._drop_scan_mark(gid, [member["id"]])
+        except BaseException:
+            # Stopped on the way (Ctrl+C, a refused sign-in): the same goes for a
+            # member who was not reached, as soon as another one's cursor has moved.
+            moved = {i for i in cursors if manager.get_last_ts(gid, i) != cursors[i]}
+            waiting = [m["id"] for m in left if m["id"] not in moved]
+            if moved and waiting:
+                self._drop_scan_mark(gid, waiting)
+            raise
         if left:
             logger.warning(
                 "room_listed_members_not_synced",
@@ -2223,9 +2284,11 @@ h1 {{ margin-bottom: 0.5em; }}
             return False
 
         if not scan:
-            if not named_only and not await manager.room_archive_complete(
-                group, all_messages
-            ):
+            expected = all_messages
+            if named_only:  # the other authors' rows were left out on purpose
+                named = {m["id"] for m in api_members}
+                expected = [m for m in all_messages if author_id(m) in named]
+            if not await manager.room_archive_complete(group, expected):
                 logger.warning("room_archive_incomplete", group_id=gid)
                 if partial is not None:
                     partial.append(gid)
@@ -2272,15 +2335,15 @@ h1 {{ margin-bottom: 0.5em; }}
         other rooms' results are kept for Phase 3.
 
         How each room is read (``_plan_room_read``) is decided before the first
-        request. When any read is paced, those rooms are read one at a time, the
-        person is told that it takes a while (``run_paced_read``), and the client
-        spaces the timeline requests of all rooms (``timeline_min_interval =
-        SCAN_TIMELINE_INTERVAL``, logged as ``sync_timeline_pacing``) until it is
-        reset to 0.0, however the run ends. A ``RateLimitedError`` (HTTP 429) in any
-        room trips a per-run circuit breaker: rooms that have not started their
-        timeline fetch are deferred (``room_sync_deferred``), keep their cursors
-        and scan state, and are retried by the next run.
-        ``sync_rate_limit_summary`` lists them at the end.
+        request. When any read is paced, or could not be decided yet, the paced
+        rooms are read one at a time, the person is told that it takes a while
+        (``run_paced_read``), and the client spaces the timeline requests of all
+        rooms (``timeline_min_interval = SCAN_TIMELINE_INTERVAL``, logged as
+        ``sync_timeline_pacing``) until it is reset to 0.0, however the run ends.
+        A ``RateLimitedError`` (HTTP 429) in any room trips a per-run circuit
+        breaker: rooms that have not started their timeline fetch are deferred
+        (``room_sync_deferred``), keep their cursors and scan state, and are
+        retried by the next run. ``sync_rate_limit_summary`` lists them at the end.
 
         Args:
             session: The shared aiohttp session.
@@ -2321,13 +2384,15 @@ h1 {{ margin-bottom: 0.5em; }}
             return_exceptions=True,
         )
         # A room whose plan failed is planned again in its own turn, where an error
-        # fails that room only.
+        # fails that room only. That read may be a paced one, so it counts as such.
         reads = {
             gid: plan
             for gid, plan in zip(tasks_by_group, plans)
             if isinstance(plan, RoomRead)
         }
-        paced_rooms = sum(1 for read in reads.values() if read.paced)
+        paced_rooms = sum(
+            1 for plan in plans if not isinstance(plan, RoomRead) or plan.paced
+        )
         if paced_rooms:
             logger.info(get_string("run_paced_read"))
 
@@ -2528,6 +2593,7 @@ h1 {{ margin-bottom: 0.5em; }}
         from pysaka.credentials import TokenManager
 
         # 1. LOAD CONFIG & TOKENS
+        self.met_rate_limit = False
         config = self.load_config()
 
         try:
@@ -2613,6 +2679,8 @@ h1 {{ margin-bottom: 0.5em; }}
                     try:
                         members = await self.client.get_members(session, group["id"])
                     except ApiError as e:
+                        if isinstance(e, RateLimitedError):
+                            self.met_rate_limit = True
                         logger.warning(
                             "group_members_failed",
                             group_id=group["id"],
@@ -2721,6 +2789,7 @@ h1 {{ margin-bottom: 0.5em; }}
                     members_not_found=unknown_members,
                     failed_files=failed_files,
                     unread_state=state_file if state_problem == "unreadable" else None,
+                    rate_limited=self.met_rate_limit,
                 )
                 if complete:
                     logger.info(get_string("run_done").strip())
@@ -2737,7 +2806,13 @@ h1 {{ margin-bottom: 0.5em; }}
             raise
         except Exception as e:
             shown, fields = _describe_error(e)
-            logger.error(get_string("run_error").format(shown), **fields)
+            if isinstance(e, RateLimitedError):
+                self.met_rate_limit = True
+                logger.debug("run_ended_by_rate_limit", **fields)
+            else:
+                logger.error(get_string("run_error").format(shown), **fields)
+            if self.met_rate_limit:
+                logger.warning(get_string("run_rate_limited"))
             logger.debug("run_error_places", places=_error_places(e))
             return False
 

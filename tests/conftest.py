@@ -1,6 +1,6 @@
-"""Keep the suite away from the developer's own files and keyring.
+"""Keep the suite away from the developer's own files and keyring, and the network.
 
-Two layers, both active for every test:
+Three layers, all active for every test:
 
 1. ``isolated_home`` points the home folder, and so pysaka's per-user data
    folder, at a fresh temporary folder, replaces ``TokenManager`` and puts
@@ -8,8 +8,11 @@ Two layers, both active for every test:
 2. An audit hook refuses every open, listing or change under the real data
    folders before it happens. ``guard_real_user_data`` then fails the test, even
    if the code under test swallowed the refusal.
+3. A second audit hook does the same for connections to another computer, with
+   ``guard_network``.
 """
 
+import ipaddress
 import os
 import sys
 from datetime import datetime, timezone
@@ -147,6 +150,61 @@ def guard_real_user_data():
         pytest.fail(
             "test touched the real user data folder:\n" + "\n".join(_violations)
         )
+
+
+_connections: list = []
+
+
+class NetworkAccess(BaseException):
+    """Not an ``Exception``, so ``except Exception`` cannot swallow it."""
+
+
+def _is_on_this_computer(host) -> bool:
+    """Whether a host is a loopback address, or no address of a network at all."""
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    if not isinstance(host, str):  # None: this computer; a number: no IP socket
+        return True
+    try:
+        return ipaddress.ip_address(host.split("%")[0]).is_loopback
+    except ValueError:
+        return host in ("", "localhost")
+
+
+def _refuse_network(event: str, args: tuple) -> None:
+    """Refuse a connection, and the name lookup before it, to another computer.
+
+    Allowed: loopback, because asyncio on Windows connects its own socket pair
+    that way, and Unix sockets, whose address is a path and never leaves this
+    computer.
+    """
+    if event == "socket.connect":
+        address = args[1]
+        if not isinstance(address, tuple):  # the path of a Unix socket
+            return
+        host = address[0]
+    elif event == "socket.getaddrinfo":
+        host = args[0]
+    else:
+        return
+    if not _is_on_this_computer(host):
+        _connections.append(f"{event}: {host}")
+        raise NetworkAccess(f"{event} to another computer: {host}")
+
+
+sys.addaudithook(_refuse_network)
+
+
+@pytest.fixture(autouse=True)
+def guard_network():
+    """Fail a test that tried to reach another computer.
+
+    Yields the list of refused connections and name lookups.
+    """
+    _connections.clear()
+    yield _connections
+    if _connections:
+        pytest.fail("test tried to use the network:\n" + "\n".join(_connections))
 
 
 @pytest.fixture(autouse=True)

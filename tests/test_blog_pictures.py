@@ -95,6 +95,34 @@ async def test_nogizaka_page_uses_the_saved_picture(tmp_path, written):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("address", "name"),
+    [
+        ("/files/46/diary/picture", "img_0"),
+        ("/files/a.jpg?v=1.2", "img_0.jpg"),
+        ("/files/picture?name=a/b.png", "img_0"),
+        ("/files/a.JPEG", "img_0.JPEG"),
+        ("/files/a.jpeg_large", "img_0"),
+        ("/files/a.abcdef", "img_0"),
+    ],
+)
+async def test_picture_name_takes_only_a_short_extension_of_the_path(
+    tmp_path, address, name
+):
+    entry = _nogizaka_post(f'<img src="{address}">')
+
+    folder, page = await _page(tmp_path, Group.NOGIZAKA46, entry, Site())
+
+    assert f'<img src="./images/{name}">' in page
+    pictures = {p.name: p.read_bytes() for p in (folder / "images").iterdir()}
+    assert pictures == {name: b"picture"}
+
+
+def test_picture_address_that_cannot_be_taken_apart_gets_no_extension():
+    assert SakaCLI._picture_name(3, "https://[broken/a.jpg") == "img_3"
+
+
+@pytest.mark.asyncio
 async def test_an_escaped_address_is_recognised(tmp_path):
     entry = _nogizaka_post('<img src="/files/a.jpg?w=1&amp;h=2">')
 

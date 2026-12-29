@@ -92,7 +92,7 @@ async def test_scanned_room_uses_cursor_and_default_page_delay():
         "session", GID, since_ts=WINDOW_START
     )
     assert len(manager.sync_member.await_args_list) == 1
-    assert manager.sync_member.await_args.kwargs["ignore_cursor"] is False
+    assert manager.sync_member.await_args.kwargs["ignore_cursor"] is True
     manager.room_archive_complete.assert_awaited_once_with(GROUP, MESSAGES)
     manager.mark_history_scanned.assert_not_called()
 

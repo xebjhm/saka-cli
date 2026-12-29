@@ -320,6 +320,29 @@ async def test_one_message_that_could_not_be_stored_leaves_the_room_out(
     assert saved_ids(tmp_path, MEMBER["id"]) == [1, 2, 3]
 
 
+async def test_message_that_became_visible_late_is_saved(tmp_path):
+    """She wrote both; the older one is only returned after the newer one was saved."""
+    noon = {**text(1, day=2), "published_at": "2026-01-02T12:00:00Z"}
+    late = {**text(2, day=2), "published_at": "2026-01-02T11:58:00Z"}
+    client = FakeClient([noon])
+    assert (await run(tmp_path, client))[0] is True
+
+    client.messages.append(late)
+    result, events, _, window = await run(tmp_path, client)
+
+    assert result is True
+    assert "room_archive_incomplete" not in events
+    assert window == {"since_ts": "2026-01-02T11:55:00Z"}
+    assert saved_ids(tmp_path, MEMBER["id"]) == [2, 1]
+    assert listed_cursor(tmp_path) == "2026-01-02T12:00:00Z"
+
+    # Reading both once more leaves the file as it is.
+    [file] = (tmp_path / "out" / HINATA).glob("messages/*/7 */messages.json")
+    before = file.read_bytes()
+    assert (await run(tmp_path, client))[0] is True
+    assert file.read_bytes() == before
+
+
 async def test_member_without_messages_is_not_reported_as_unsaved(tmp_path):
     client = FakeClient([])
     assert (await run(tmp_path, client))[0] is True
@@ -382,7 +405,6 @@ async def test_window_starts_before_the_oldest_cursor(cursors, expected):
     [
         ({}, True),
         ({"member_id": 8}, False),
-        ({"published_at": "2026-01-01T00:00:00Z"}, False),  # before her cursor
         ({"text": ""}, False),  # an empty system entry
         ({"text": None, "state": "canceled"}, True),
         ({"text": None, "type": "picture"}, True),
@@ -392,6 +414,6 @@ async def test_window_starts_before_the_oldest_cursor(cursors, expected):
 async def test_rows_the_sdk_should_have_stored(change, expected):
     row = {**text(5, day=2), **change}
 
-    found = SakaCLI._has_rows_to_save([row], MEMBER["id"], "2026-01-02T00:00:00Z")
+    found = SakaCLI._has_rows_to_save([row], MEMBER["id"])
 
     assert found is expected

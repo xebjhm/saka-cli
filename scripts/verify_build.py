@@ -9,8 +9,7 @@ Usage:
 
 Tests:
     1. --help returns 0
-    2. --version returns 0
-    3. Output contains expected strings
+    2. Its output contains expected strings
 """
 
 import subprocess
@@ -52,8 +51,7 @@ def test_help():
         return False
 
     # Check expected strings
-    # "scraper" might be localized, so we remove it or check loosely
-    expected = ["usage", "pysaka", "options"]
+    expected = ["usage", "saka-cli", "options"]
     for exp in expected:
         if exp.lower() not in stdout.lower():
             print(f"   ❌ Missing expected string: {exp}")
@@ -61,27 +59,6 @@ def test_help():
             return False
 
     print("   ✅ --help works")
-    return True
-
-
-def test_version():
-    """Test --version flag."""
-    print("📋 Testing --version...")
-    exe = get_exe_path()
-
-    # Try -V or --version
-    code, stdout, stderr = run_command([str(exe), "-V"])
-
-    # Some CLI might not have -V, that's okay
-    if code != 0:
-        print("   ⚠️ -V not available, skipping version check")
-        return True
-
-    if "0.1.0" in stdout:
-        print("   ✅ Version info available")
-    else:
-        print(f"   ⚠️ Unexpected version output: {stdout.strip()}")
-
     return True
 
 
@@ -131,7 +108,6 @@ def main():
 
     results = []
     results.append(("--help", test_help()))
-    results.append(("--version", test_version()))
 
     print()
     print("=" * 40)

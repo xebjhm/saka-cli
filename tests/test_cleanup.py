@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from keyring.backends import fail
 from keyring.errors import KeyringLocked, NoKeyringError, PasswordDeleteError
 from pysaka import Group, get_user_data_dir
 from pysaka.credentials import TokenManager as RealTokenManager
@@ -111,6 +112,28 @@ async def test_nothing_stored_reports_nothing_removed(fake_keyrings):
     signins = get_string("cleanup_removed_signins").split("{}")[0]
     assert not any(line.startswith(signins) for line in lines)
     assert get_string("cleanup_done") in lines
+
+
+@pytest.mark.asyncio
+async def test_without_a_working_keyring_no_store_is_opened(monkeypatch):
+    """``keyring`` then has one in use that refuses everything."""
+    monkeypatch.setattr("keyring.core._keyring_backend", fail.Keyring())
+    tokens = MagicMock()
+    monkeypatch.setattr("pysaka.credentials.TokenManager", tokens)
+    log = MagicMock()
+
+    result, _, lines = await _cleanup(log=log)
+
+    assert result is True
+    tokens.assert_not_called()  # the SDK logs errors when it opens this one
+    log.warning.assert_not_called()
+    signins = get_string("cleanup_removed_signins").split("{}")[0]
+    assert not any(line.startswith(signins) for line in lines)
+    assert get_string("cleanup_done") in lines
+    (finished,) = [
+        c for c in log.debug.call_args_list if c.args[0] == "cleanup_finished"
+    ]
+    assert (finished.kwargs["signins"], finished.kwargs["old_signins"]) == (0, 0)
 
 
 @pytest.mark.asyncio

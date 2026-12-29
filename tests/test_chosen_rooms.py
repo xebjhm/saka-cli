@@ -4,9 +4,14 @@ The real ``SyncManager`` writes to ``tmp_path`` (see test_service_folder.py for
 the fake client).
 """
 
-import pytest
-from pysaka import ApiError, Group
+import asyncio
+from unittest.mock import MagicMock
 
+import pysaka.manager
+import pytest
+from pysaka import ApiError, Group, SessionExpiredError, SyncManager
+
+from saka_cli.cli import SakaCLI
 from saka_cli.strings import get_string
 from test_service_folder import HINATA, FakeClient, back_up, files_in, read_json
 from test_sync_cursor import refuse_writes
@@ -192,6 +197,33 @@ async def test_named_run_without_new_messages_of_others_keeps_the_scan_mark(tmp_
     assert is_scanned(tmp_path)
 
 
+async def test_message_of_a_named_member_that_could_not_be_stored_is_reported(
+    tmp_path, monkeypatch
+):
+    client = Rooms()
+    await run(tmp_path, client, group_ids=[1])
+    client.messages += [message(4, 7, 4), message(5, 7, 9), message(6, 8, 9)]
+    normalize = pysaka.manager.normalize_message
+
+    def failing_for_4(row):
+        if row["id"] == 4:
+            raise ValueError("unexpected row")
+        return normalize(row)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(pysaka.manager, "normalize_message", failing_for_4)
+        result, events = await run(tmp_path, client, group_ids=[1], member_ids=[7])
+    assert result is False  # main() turns this into exit code 1
+    assert get_string("run_left_rooms").format("部屋いち") in events
+    assert "room_archive_incomplete" in events
+
+    # Message 6 is of a member who was not named: it does not count.
+    result, events = await run(tmp_path, client, group_ids=[1], member_ids=[7])
+    assert result is True
+    assert "room_archive_incomplete" not in events
+    assert saved(tmp_path) == {7: [1, 4, 5], 8: [2], OFFICIAL: [3]}
+
+
 # --- a listed member whose messages could not be saved ------------------------
 
 
@@ -237,6 +269,96 @@ async def test_later_listed_members_wait_when_the_scan_mark_cannot_be_dropped(
     result, _ = await run(tmp_path, client, group_ids=[1])
     assert result is True
     assert saved(tmp_path) == {7: [1, 5], 8: [2, 4], OFFICIAL: [3]}
+
+
+# --- a run stopped between two listed members ---------------------------------
+
+
+class Stopped(BaseException):
+    """Like KeyboardInterrupt, which asyncio would not hand to the test."""
+
+
+def stop_at(patched, member_id: int, error: BaseException, after=False) -> None:
+    """Raise ``error`` in place of syncing a member, or right after it."""
+    sync_member = SyncManager.sync_member
+
+    async def stopping(self, session, group, member, *args, **kwargs):
+        if member["id"] != member_id:
+            return await sync_member(self, session, group, member, *args, **kwargs)
+        if after:  # as in the step of her profile pictures
+            await sync_member(self, session, group, member, *args, **kwargs)
+        raise error
+
+    patched.setattr(SyncManager, "sync_member", stopping)
+
+
+@pytest.mark.parametrize(
+    "member_id, after", [(8, False), (7, True)], ids=["at-the-second", "in-the-first"]
+)
+async def test_messages_of_a_member_the_stopped_run_did_not_reach_are_saved(
+    tmp_path, monkeypatch, member_id, after
+):
+    client = Rooms()
+    await run(tmp_path, client, group_ids=[1])
+    client.messages += [message(4, 8, 4), message(5, 7, 9)]
+
+    with monkeypatch.context() as patched:
+        stop_at(patched, member_id, asyncio.CancelledError(), after)
+        with pytest.raises(asyncio.CancelledError):
+            await run(tmp_path, client, group_ids=[1])
+    assert saved(tmp_path) == {7: [1, 5], 8: [2], OFFICIAL: [3]}
+    assert not is_scanned(tmp_path)
+    client.members[1] = [ANNA]  # Bea leaves the room
+
+    result, _ = await run(tmp_path, client, group_ids=[1])
+    assert result is True
+    assert saved(tmp_path) == {7: [1, 5], 8: [2, 4], OFFICIAL: [3]}
+    assert is_scanned(tmp_path)
+
+
+async def test_run_stopped_before_any_listed_cursor_moved_keeps_the_scan_mark(
+    tmp_path, monkeypatch
+):
+    client = Rooms()
+    await run(tmp_path, client, group_ids=[1])
+    client.messages += [message(4, 8, 4), message(5, 7, 9)]
+
+    with monkeypatch.context() as patched:
+        stop_at(patched, 7, asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            await run(tmp_path, client, group_ids=[1])
+
+    assert is_scanned(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [asyncio.CancelledError(), Stopped(), SessionExpiredError("expired")],
+    ids=["cancelled", "interrupted", "sign-in"],
+)
+async def test_what_stops_a_room_leaves_it_unchanged(tmp_path, monkeypatch, error):
+    client = Rooms()
+    await run(tmp_path, client, group_ids=[1])
+    client.messages += [message(4, 8, 4), message(5, 7, 9)]
+    cli = SakaCLI(output_dir=str(tmp_path / "out"), group=Group.HINATAZAKA46)
+    cli.manager = SyncManager(client, tmp_path / "out" / HINATA)
+    group = client.rooms[0]
+    stop_at(monkeypatch, 8, error)
+
+    with pytest.raises(type(error)) as caught:
+        await cli._sync_room_body(
+            MagicMock(),
+            1,
+            [{"group": group, "member": member} for member in (ANNA, BEA)],
+            [],
+            {},
+            asyncio.Semaphore(1),
+            MagicMock(total=2),
+            asyncio.Event(),
+        )
+
+    assert caught.value is error
+    assert not is_scanned(tmp_path)
 
 
 # --- rooms without a member list ---------------------------------------------
