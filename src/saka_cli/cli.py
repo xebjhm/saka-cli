@@ -1,5 +1,7 @@
 import asyncio
 import argparse
+import contextlib
+import os
 import time
 import json
 import traceback
@@ -7,7 +9,7 @@ import sys
 import structlog
 from collections import defaultdict
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from tqdm import tqdm
 from datetime import datetime, timezone
 import locale
@@ -42,8 +44,6 @@ def detect_system_language():
     lang_code = "en"
     try:
         # Priority 1: Environment Variables (Standard override)
-        import os
-
         lang_sys = (
             os.environ.get("LANG")
             or os.environ.get("LANGUAGE")
@@ -489,8 +489,8 @@ class SakaCLI:
 
         Returns:
             True when a new sign-in was stored. False, after saying why, when
-            Chrome is missing, the sign-in did not finish or the credential store
-            refused it. Any other browser error is raised.
+            Chrome is missing, the browser could not be opened, the sign-in did
+            not finish or the credential store refused it.
         """
         import platform
 
@@ -505,52 +505,34 @@ class SakaCLI:
         auth_dir = get_auth_dir()
         logger.info(get_string("setup_auth_dir").format(auth_dir))
 
-        # Use Chrome (requires Chrome to be installed)
-        try:
-            creds = await BrowserAuth.login(
+        async def open_sign_in():
+            return await BrowserAuth.login(
                 self.group,
                 headless=False,
                 user_data_dir=str(auth_dir),
                 channel="chrome",
             )
-        except Exception as e:
-            if "Executable doesn't exist" in str(e) or "chrome" in str(e).lower():
-                # Linux: Auto-install Chrome
-                if is_linux:
-                    logger.warning(get_string("setup_chrome_not_found"))
-                    logger.info(get_string("setup_install_chrome"))
-                    try:
-                        import subprocess
-                        import sys
 
-                        result = subprocess.run(
-                            [sys.executable, "-m", "playwright", "install", "chrome"],
-                            capture_output=False,
-                        )
-                        if result.returncode != 0:
-                            raise Exception(
-                                f"playwright install failed with code {result.returncode}"
-                            )
-                        logger.info(get_string("setup_chrome_success"))
-                        creds = await BrowserAuth.login(
-                            self.group,
-                            headless=False,
-                            user_data_dir=str(auth_dir),
-                            channel="chrome",
-                        )
-                    except Exception as install_error:
-                        logger.error(
-                            get_string("setup_chrome_fail").format(install_error)
-                        )
-                        logger.error(get_string("setup_manual_linux"))
-                        return False
-                else:
-                    # Windows: Prompt user to install manually
-                    logger.warning(get_string("setup_chrome_not_found"))
-                    logger.error(get_string("setup_manual_other"))
-                    return False
-            else:
-                raise e
+        try:
+            creds = await open_sign_in()
+        except Exception as e:
+            if not self._is_chrome_missing(e):
+                self._report_browser_error(e)
+                return False
+            logger.warning(get_string("setup_chrome_not_found"))
+            if not is_linux:
+                logger.error(get_string("setup_manual_other"))
+                return False
+            logger.info(get_string("setup_install_chrome"))
+            if not await self._install_chrome():
+                logger.error(get_string("setup_manual_linux"))
+                return False
+            logger.info(get_string("setup_chrome_success"))
+            try:
+                creds = await open_sign_in()
+            except Exception as retry_error:
+                self._report_browser_error(retry_error)
+                return False
 
         if creds:
             # SAVE TO KEYRING / TOKEN MANAGER
@@ -580,6 +562,84 @@ class SakaCLI:
 
         logger.error(get_string("setup_login_fail"))
         return False
+
+    @staticmethod
+    def _is_chrome_missing(error: Exception) -> bool:
+        """Whether ``error`` is Playwright's "Chromium distribution 'chrome' is not
+        found". Playwright has no error type of its own for it, and the text of any
+        other launch error can hold the path of Chrome.
+        """
+        text = str(error)
+        return "distribution 'chrome'" in text and "is not found" in text
+
+    @staticmethod
+    def _report_browser_error(error: Exception) -> None:
+        """Say in one line why the sign-in window did not open.
+
+        Only a reason and the error type are logged: Playwright's text carries the
+        start command, with the profile path in it.
+        """
+        text = str(error)
+        if "XServer" in text or "Missing X server" in text:
+            reason = "no_display"
+        elif (
+            "ProcessSingleton" in text
+            or "profile appears to be in use" in text
+            or "existing browser session" in text
+        ):
+            reason = "profile_in_use"
+        else:
+            reason = "fail"
+        logger.error(
+            get_string(f"setup_browser_{reason}"),
+            reason=reason,
+            error_type=type(error).__name__,
+        )
+
+    @staticmethod
+    async def _install_chrome() -> bool:
+        """Install Google Chrome with Playwright's installer; True when it did.
+
+        Starts the Playwright driver itself, as pysaka does for its own browser:
+        in the packaged binary ``sys.executable`` is this tool, not Python. The
+        installer shares this terminal, because it can ask for a password.
+        """
+        try:
+            from playwright._impl._driver import (
+                compute_driver_executable,
+                get_driver_env,
+            )
+
+            # One path in older Playwright versions, (node, cli.js) in newer ones.
+            driver: Any = compute_driver_executable()
+            parts = driver if isinstance(driver, tuple) else (driver,)
+            process = await asyncio.create_subprocess_exec(
+                *[str(part) for part in parts],
+                "install",
+                "chrome",
+                env=get_driver_env(),
+            )
+        except Exception as e:
+            logger.error(
+                get_string("setup_chrome_fail"),
+                reason="not_started",
+                error_type=type(e).__name__,
+            )
+            return False
+        try:
+            exit_code = await process.wait()
+        finally:
+            if process.returncode is None:  # interrupted
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+        if exit_code != 0:
+            logger.error(
+                get_string("setup_chrome_fail"),
+                reason="exit_code",
+                exit_code=exit_code,
+            )
+            return False
+        return True
 
     async def process_member(self, session, task, media_queue, pbar):
         # Wrapper to call manager.sync_member
@@ -1381,6 +1441,11 @@ h1 {{ margin-bottom: 0.5em; }}
             tokens: The ``TokenManager`` holding that session. The client writes
                 every renewed token to it, with the current cookies, at once.
         """
+        # The silent renewal through the browser uses the installed Chrome, which
+        # the sign-in needs too (the SDK then tries Edge). Without this the SDK
+        # downloads a browser into its own folder: in the one-file binary, a folder
+        # that is deleted at exit. A value the person has set is kept.
+        os.environ.setdefault("PYSAKA_BROWSER_CHANNEL", "chrome")
         client = Client(
             group=self.group,
             access_token=token_data.get("access_token"),
