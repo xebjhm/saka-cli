@@ -2,6 +2,7 @@ import asyncio
 import argparse
 import time
 import json
+import re
 import traceback
 import sys
 import structlog
@@ -112,10 +113,29 @@ def save_cli_prefs(prefs: dict) -> None:
 
 
 def parse_int_list(value: str) -> list[int]:
-    """Parse comma or space-separated integers."""
-    if "," in value:
-        return [int(x.strip()) for x in value.split(",") if x.strip()]
-    return [int(value)]
+    """Parse IDs separated by commas, spaces or both.
+
+    Raises:
+        ValueError: if the value holds no ID, or a part is not an unsigned
+            whole number.
+    """
+    parts = [part for part in re.split(r"[,\s]+", value) if part]
+    if not parts or not all(part.isdecimal() for part in parts):
+        raise ValueError(f"not a list of IDs: {value!r}")
+    return [int(part) for part in parts]
+
+
+def _id_list_argument(value: str) -> list[int]:
+    """``parse_int_list`` for argparse: a bad value is a usage error.
+
+    argparse names the option in front of the message and exits with code 2.
+    """
+    try:
+        return parse_int_list(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            get_string("arg_bad_ids").format(repr(value))
+        ) from None
 
 
 class SakaCLI:
@@ -1646,9 +1666,21 @@ def get_parser():
     parser.add_argument(
         "--include-offline", action="store_true", help=get_string("help_offline")
     )
-    parser.add_argument("-g", "--group", type=str, help=get_string("help_group"))
+    # "extend": a repeated option adds to the IDs given before it.
     parser.add_argument(
-        "-m", "--members", type=str, nargs="*", help=get_string("help_members")
+        "-g",
+        "--group",
+        type=_id_list_argument,
+        action="extend",
+        help=get_string("help_group"),
+    )
+    parser.add_argument(
+        "-m",
+        "--members",
+        type=_id_list_argument,
+        action="extend",
+        nargs="*",
+        help=get_string("help_members"),
     )
     parser.add_argument(
         "--cleanup", action="store_true", help=get_string("help_cleanup")
@@ -1729,16 +1761,11 @@ def main():
     include_offline = args.include_offline
     mode = "blog" if args.blog else "message"
 
-    # Parse group IDs (comma or space-separated)
-    group_ids = []
-    if args.group:
-        group_ids = parse_int_list(args.group)
-
-    # Parse member IDs (comma or space-separated, can be multiple args)
-    member_ids = []
-    if args.members:
-        for m in args.members:
-            member_ids.extend(parse_int_list(m))
+    # The parser has read the IDs; each -m value is a list of its own.
+    group_ids = list(dict.fromkeys(args.group or []))
+    member_ids = list(
+        dict.fromkeys(m_id for value in args.members or [] for m_id in value)
+    )
 
     exit_code = None
 
