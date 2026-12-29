@@ -3,8 +3,8 @@
 Two layers, both active for every test:
 
 1. ``isolated_home`` points the home folder, and so pysaka's per-user data
-   folder, at a fresh temporary folder, and replaces ``TokenManager`` so the OS
-   keyring is never opened.
+   folder, at a fresh temporary folder, replaces ``TokenManager`` and puts
+   in-memory stores in place of the OS keyring and the plaintext one.
 2. An audit hook refuses every open, listing or change under the real data
    folders before it happens. ``guard_real_user_data`` then fails the test, even
    if the code under test swallowed the refusal.
@@ -16,6 +16,28 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from keyring.backend import KeyringBackend
+from keyring.errors import PasswordDeleteError
+
+
+class FakeKeyring(KeyringBackend):
+    """A credential store in memory."""
+
+    priority = 1
+
+    def __init__(self):
+        super().__init__()
+        self.entries: dict = {}  # (service, username) -> password
+
+    def get_password(self, service, username):
+        return self.entries.get((service, username))
+
+    def set_password(self, service, username, password):
+        self.entries[(service, username)] = password
+
+    def delete_password(self, service, username):
+        if self.entries.pop((service, username), None) is None:
+            raise PasswordDeleteError("no such entry")
 
 
 def _norm(path) -> str:
@@ -26,12 +48,17 @@ def _real_data_dirs() -> tuple:
     """The developer's data folders, read before any test changes the home."""
     home = Path.home()
     candidates = [
-        home / ".local" / "share" / "pysaka",
-        home / "Library" / "Application Support" / "pysaka",
-        home / "AppData" / "Roaming" / "pysaka",
-        # The plaintext keyring fallback (keyrings.alt).
-        home / ".local" / "share" / "python_keyring",
+        base / name
+        for base in (
+            home / ".local" / "share",
+            home / "Library" / "Application Support",
+            home / "AppData" / "Roaming",
+        )
+        # pysaka's folder, and the one of saka-cli 0.1.1
+        for name in ("pysaka", "pyhako")
     ]
+    # The plaintext keyring fallback (keyrings.alt).
+    candidates.append(home / ".local" / "share" / "python_keyring")
     xdg = os.environ.get("XDG_DATA_HOME")
     if xdg:
         candidates.append(Path(xdg) / "python_keyring")
@@ -109,8 +136,22 @@ def isolated_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
+    monkeypatch.delenv("PYSAKA_ALLOW_PLAINTEXT_KEYRING", raising=False)
 
     token_manager = MagicMock(name="TokenManager")
     token_manager.return_value.load_session.return_value = None
     monkeypatch.setattr("pysaka.credentials.TokenManager", token_manager)
     return home
+
+
+@pytest.fixture(autouse=True)
+def fake_keyrings(monkeypatch):
+    """In-memory stores for code that reaches the keyring directly.
+
+    Returns:
+        The system store and the plaintext store of ``keyrings.alt``.
+    """
+    system, plaintext = FakeKeyring(), FakeKeyring()
+    monkeypatch.setattr("keyring.core._keyring_backend", system)
+    monkeypatch.setattr("keyrings.alt.file.PlaintextKeyring", lambda: plaintext)
+    return system, plaintext

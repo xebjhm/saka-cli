@@ -101,12 +101,12 @@ async def test_hako_cli_cleanup_secure(isolated_home):
 
         await cli.cleanup_wizard()
 
-        # Verify that delete_session was called multiple times (for each group)
-        assert MockTM.return_value.delete_session.call_count >= 3
+        # Verify that delete_session_strict was called multiple times (for each group)
+        assert MockTM.return_value.delete_session_strict.call_count >= 3
         # Strict checking:
         from unittest.mock import call
 
-        MockTM.return_value.delete_session.assert_has_calls(
+        MockTM.return_value.delete_session_strict.assert_has_calls(
             [call("nogizaka46"), call("sakurazaka46"), call("hinatazaka46")],
             any_order=True,
         )
