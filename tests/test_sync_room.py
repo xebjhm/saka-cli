@@ -65,7 +65,7 @@ async def test_unscanned_room_rescans_all_authors_and_marks_scanned():
         "session", GROUP, [MEMBER_79], MESSAGES, {79: MEMBER_79}
     )
     synced = [c.args[2]["id"] for c in manager.sync_member.await_args_list]
-    assert synced == [79, 22, 0]
+    assert synced == [22, 0, 79]  # the listed member last
     for call in manager.sync_member.await_args_list:
         assert call.kwargs["ignore_cursor"] is True
         assert call.kwargs["prefetched_messages"] is MESSAGES
@@ -93,7 +93,7 @@ async def test_scanned_room_uses_cursor_and_default_page_delay():
     )
     assert len(manager.sync_member.await_args_list) == 1
     assert manager.sync_member.await_args.kwargs["ignore_cursor"] is False
-    manager.room_archive_complete.assert_not_awaited()
+    manager.room_archive_complete.assert_awaited_once_with(GROUP, MESSAGES)
     manager.mark_history_scanned.assert_not_called()
 
 

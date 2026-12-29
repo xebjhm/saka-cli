@@ -1221,6 +1221,7 @@ class SakaCLI:
         closed=(),
         not_found=(),
         members_not_found=(),
+        no_members=(),
     ) -> bool:
         """Print the closing summary of what this run left out.
 
@@ -1234,6 +1235,7 @@ class SakaCLI:
             closed: Names of the rooms asked for that the service has closed.
             not_found: Ids of the rooms asked for that the account does not have.
             members_not_found: Ids of the members asked for that no room lists.
+            no_members: Names of the open rooms whose member list came back empty.
 
         Returns:
             True when something was left out (and printed), False otherwise.
@@ -1248,6 +1250,7 @@ class SakaCLI:
             or closed
             or not_found
             or members_not_found
+            or no_members
         ):
             return False
         logger.warning(get_string("run_done_partial"))
@@ -1255,6 +1258,10 @@ class SakaCLI:
             logger.warning(get_string("run_left_state_unread").format(unread_state))
         if rooms:
             logger.warning(get_string("run_left_rooms").format(", ".join(rooms)))
+        if no_members:
+            logger.warning(
+                get_string("run_left_rooms_no_members").format(", ".join(no_members))
+            )
         if closed:
             logger.warning(
                 get_string("run_left_rooms_closed").format(", ".join(closed))
@@ -1498,12 +1505,17 @@ h1 {{ margin-bottom: 0.5em; }}
         The SDK keeps an author's cursor at or before a message whose file is
         still missing. For an author the room no longer lists, the listed
         members' cursors do not cover that message, so hers has to widen the
-        window. A cursor is held back when it is older than her newest saved
-        message, or when a file from it onwards is missing and was not given
-        up. Any other cursor is left out, or the room would always be read from
-        the last day of its longest-gone author. An unreadable
+        window. A cursor counts as held back when it is older than her newest
+        saved message, or when a file from it onwards is missing and was not
+        given up. Any other cursor is left out, or the room would always be read
+        from the last day of its longest-gone author. An unreadable
         ``messages.json`` counts as held back: reading her newest message
         again makes the SDK rebuild the file.
+
+        A cursor also stays behind messages that could not be saved, but those
+        leave no trace on disk, so this method does not find them. For them
+        ``_sync_room_body`` syncs these authors before the listed members and
+        drops the room's scan mark when their messages were not saved.
 
         Blocking (reads one ``messages.json`` per such author).
 
@@ -1621,24 +1633,58 @@ h1 {{ margin-bottom: 0.5em; }}
             manager.get_last_ts(gid, t["member"]["id"]) is None for t in group_tasks
         )
 
-    def _note_unlisted_rows(self, gid: int, listed: set, messages: list) -> None:
-        """Have the next full run scan a room whose other authors wrote something new.
+    def _drop_scan_mark(self, gid: int, member_ids: list) -> bool:
+        """Have the next run without ``-m`` read the whole room again.
 
-        Syncing only some members moves their cursors past messages of authors
-        the room does not list. No cursor stands for those messages, so a later
-        run would not read them: the room's scan mark is dropped before any
-        cursor moves. Listed members need nothing, their own cursors stay.
+        Removes ``history_scanned_at`` from the room's sync state and saves the
+        state, logged as ``room_scan_needed_again``. A room that is not marked
+        as scanned is left as it is.
 
         Args:
             gid: Room (group) id.
-            listed: Ids of all members the room lists.
+            member_ids: Authors whose messages are the reason, for the log.
+
+        Returns:
+            True when the room had no mark, or its mark was removed and the
+            state was saved. False otherwise.
+        """
+        manager = self.manager
+        if manager is None:
+            raise RuntimeError("SyncManager is not initialised")
+        if not manager.history_scanned(gid):
+            return True
+        key = f"room_{gid}"  # where the SDK keeps history_scanned_at
+        entry = dict(manager.sync_state.get(key) or {})
+        entry.pop("history_scanned_at", None)
+        manager.sync_state[key] = entry
+        saved = manager.save_sync_state() and not manager.history_scanned(gid)
+        logger.info(
+            "room_scan_needed_again",
+            group_id=gid,
+            member_ids=sorted(member_ids),
+            saved=saved,
+        )
+        return saved
+
+    def _note_unnamed_rows(self, gid: int, named: set, messages: list) -> None:
+        """Drop a room's scan mark when an author not named with ``-m`` wrote something new.
+
+        Syncing only the named members moves their cursors past messages of the
+        other authors. For an author the room does not list, or no longer lists
+        at the next run without ``-m``, no cursor would stand for those
+        messages. New is a row after the author's own cursor, or any row of an
+        author without one. Call it before any cursor moves.
+
+        Args:
+            gid: Room (group) id.
+            named: Ids of the members this run syncs.
             messages: The timeline read in this run.
         """
         manager = self.manager
         if manager is None or not manager.history_scanned(gid):
             return
         authors = []
-        for aid in {author_id(m) for m in messages} - listed:
+        for aid in {author_id(m) for m in messages} - named:
             cursor = manager.get_last_ts(gid, aid)
             newer = [
                 m
@@ -1647,18 +1693,10 @@ h1 {{ margin-bottom: 0.5em; }}
             ]
             if self._has_rows_to_save(newer, aid, None):
                 authors.append(aid)
-        if not authors:
-            return
-        key = f"room_{gid}"  # where the SDK keeps history_scanned_at
-        entry = dict(manager.sync_state.get(key) or {})
-        entry.pop("history_scanned_at", None)
-        manager.sync_state[key] = entry
-        logger.info(
-            "room_scan_needed_again",
-            group_id=gid,
-            member_ids=sorted(authors),
-            saved=manager.save_sync_state(),
-        )
+        if authors:
+            # An unsaved drop loses nothing: it stays in the state in memory, and
+            # the named members' new cursors reach the disk only with that state.
+            self._drop_scan_mark(gid, authors)
 
     async def _sync_room(
         self,
@@ -1683,10 +1721,11 @@ h1 {{ margin-bottom: 0.5em; }}
             rate_limited: Per-run flag shared by all rooms; a private one when
                 omitted. Once set, rooms that have not started their timeline
                 fetch are deferred.
-            partial: Receives ``gid`` when the room is synced but not complete:
-                a member's messages could not be saved, or a scan ran without its
-                extra authors (``extra_room_members`` failed), was incomplete
-                (``room_archive_complete``) or could not be marked as done.
+            partial: Receives ``gid`` (possibly more than once) when the room is
+                synced but not complete: an author's messages could not be saved,
+                ``room_archive_complete`` was false for the rows read (not checked
+                with ``named_only``), or a scan ran without its extra authors
+                (``extra_room_members`` failed) or could not be marked as done.
             named_only: See ``_sync_room_body``.
 
         Returns:
@@ -1753,10 +1792,19 @@ h1 {{ margin-bottom: 0.5em; }}
 
         Authors missing from the room's member list (earlier lineups, official
         rooms, member 0 for posts without ``member_id``) come from
-        ``extra_room_members`` and are synced after the listed members. The
-        room is marked scanned only once ``room_archive_complete`` is true.
-        Members whose rows could not be saved are logged
-        (``member_messages_not_saved``) and the other members go on.
+        ``extra_room_members`` and are synced before the listed members, whose
+        cursors decide where the next window starts. When such an author's rows
+        could not be saved, the room's scan mark is dropped before the first
+        listed member is synced, so the next run without ``-m`` reads the whole
+        room. If that could not be saved, no listed member is synced
+        (``room_listed_members_not_synced``) and their cursors stay.
+
+        Authors whose rows could not be saved are logged
+        (``member_messages_not_saved``) and, apart from that case, the others go
+        on. After a run without ``named_only``, ``room_archive_complete`` tells
+        whether every row read is in the archive: a room not scanned yet is marked
+        scanned only when it is, and an already scanned room logs
+        ``room_archive_incomplete`` when it is not.
 
         Args:
             session: The shared aiohttp session.
@@ -1771,10 +1819,12 @@ h1 {{ margin-bottom: 0.5em; }}
             named_only: Sync only the members in ``group_tasks`` (``-m``): no other
                 author is added, the room is never marked scanned, and it is read
                 from these members' cursors, or in full under ``scan_sem`` when one
-                has none.
+                has none. New rows of other authors drop its scan mark
+                (``_note_unnamed_rows``).
 
         Returns:
-            True when the room was deferred, False when it was synced.
+            True when the room was deferred, False when it was synced, in full or
+            in part (see ``partial``).
 
         Raises:
             RateLimitedError: The API answered 429; the room is not synced.
@@ -1891,13 +1941,13 @@ h1 {{ margin-bottom: 0.5em; }}
             pbar.refresh()
 
         if named_only:
-            self._note_unlisted_rows(gid, group_tasks[0]["listed"], all_messages)
+            self._note_unnamed_rows(gid, {m["id"] for m in api_members}, all_messages)
 
-        # Process each member using pre-fetched data
-        for member in api_members + extra:
+        async def sync_author(member: dict) -> bool:
+            """Sync one author from the rows read; False when hers were not saved."""
 
-            async def on_progress(date_str, count, name=member["name"]):
-                pbar.set_postfix_str(f"Latest: {name} ({count})")
+            async def on_progress(date_str, count):
+                pbar.set_postfix_str(f"Latest: {member['name']} ({count})")
 
             # Read first: sync_member moves it.
             cursor = None if scan else manager.get_last_ts(gid, member["id"])
@@ -1910,17 +1960,44 @@ h1 {{ margin-bottom: 0.5em; }}
                 prefetched_messages=all_messages,
                 ignore_cursor=scan,
             )
-            if count == 0 and self._has_rows_to_save(
+            pbar.update(1)
+            if count != 0 or not self._has_rows_to_save(
                 all_messages, member["id"], cursor
             ):
-                logger.warning(
-                    "member_messages_not_saved", group_id=gid, member_id=member["id"]
-                )
-                if partial is not None:
-                    partial.append(gid)
-            pbar.update(1)
+                return True
+            logger.warning(
+                "member_messages_not_saved", group_id=gid, member_id=member["id"]
+            )
+            if partial is not None:
+                partial.append(gid)
+            return False
+
+        # The extra authors first: the listed members' cursors decide where the next
+        # window starts, so they must not move past rows of an extra author that are
+        # neither saved nor due to be read again.
+        read_again = True
+        for member in extra:
+            if not await sync_author(member):
+                read_again = self._drop_scan_mark(gid, [member["id"]]) and read_again
+        if not read_again:
+            logger.warning(
+                "room_listed_members_not_synced",
+                group_id=gid,
+                members=len(api_members),
+                reason="scan_mark_not_dropped",
+            )
+            pbar.update(len(api_members))
+            return False
+        for member in api_members:
+            await sync_author(member)
 
         if not scan:
+            if not named_only and not await manager.room_archive_complete(
+                group, all_messages
+            ):
+                logger.warning("room_archive_incomplete", group_id=gid)
+                if partial is not None:
+                    partial.append(gid)
             logger.info(
                 "room_sync_finished",
                 group_id=gid,
@@ -1974,9 +2051,7 @@ h1 {{ margin-bottom: 0.5em; }}
 
         Args:
             session: The shared aiohttp session.
-            tasks: ``{"group", "member", "listed"}`` tasks, one per member to sync;
-                ``listed`` holds the ids of all members the room lists (needed
-                with ``named_only``).
+            tasks: ``{"group", "member"}`` tasks, one per member to sync.
             media_queue: Collects media downloads for Phase 3.
             named_only: Sync only the members in ``tasks``, see ``_sync_room_body``.
 
@@ -2313,14 +2388,19 @@ h1 {{ margin-bottom: 0.5em; }}
                 target_str_ids = (
                     set(str(mid) for mid in member_ids) if member_ids else None
                 )
+                # Rooms whose member list came back empty (the SDK returns an empty
+                # list for a 404 too), so nothing of them is read.
+                rooms_no_members: list[int] = []
                 for group, members in group_results:
-                    if not members:
-                        continue
-                    listed = {m["id"] for m in members}
+                    if not members and group["id"] not in refused_rooms:
+                        logger.warning("room_without_members", group_id=group["id"])
+                        rooms_no_members.append(group["id"])
                     if target_str_ids:
                         members = [m for m in members if str(m["id"]) in target_str_ids]
                     for m in members:
-                        tasks.append({"group": group, "member": m, "listed": listed})
+                        tasks.append({"group": group, "member": m})
+                # The closing lines name these rooms, whatever was asked for.
+                unread_rooms = bool(closed_rooms or refused_rooms or rooms_no_members)
 
                 unknown_members: list[str] = []  # asked for, but in no room read
                 if target_str_ids:
@@ -2329,12 +2409,12 @@ h1 {{ margin-bottom: 0.5em; }}
                         logger.warning(
                             "requested_members_not_found", member_ids=sorted(unmatched)
                         )
-                        # She may be in a closed or refused room asked for, which
-                        # the closing lines name instead.
-                        if not (closed_rooms or refused_rooms):
+                        # She may be in one of the unread rooms, which the closing
+                        # lines name instead.
+                        if not unread_rooms:
                             unknown_members = sorted(unmatched, key=int)
-                # With a closed or refused room the closing lines say why.
-                if asked and not tasks and not (closed_rooms or refused_rooms):
+                # With an unread room the closing lines say why.
+                if asked and not tasks and not unread_rooms:
                     logger.error(get_string("run_nothing_matched"))
                     return False
 
@@ -2388,6 +2468,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 left = {*refused_rooms, *left_gids}
                 complete = not self._log_left_out(
                     rooms=[names[gid] for gid in sorted(left)],
+                    no_members=[names[gid] for gid in sorted(rooms_no_members)],
                     closed=[g.get("name") or str(g["id"]) for g in closed_rooms],
                     not_found=[str(gid) for gid in unknown_ids],
                     members_not_found=unknown_members,

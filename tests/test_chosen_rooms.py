@@ -14,6 +14,7 @@ pytestmark = pytest.mark.asyncio
 
 ANNA = {"id": 7, "name": "アンナ"}
 BEA = {"id": 8, "name": "ベア"}
+CHIE = {"id": 30, "name": "チエ"}
 OFFICIAL = 50  # writes in the room, but is not in its member list
 
 
@@ -29,7 +30,7 @@ def message(message_id: int, member_id: int, day: int) -> dict:
 
 
 class Rooms(FakeClient):
-    """Room 1 with two listed members, a closed room 2 and an open room 3."""
+    """Room 1 with two listed members, a closed room 2 and a silent open room 3."""
 
     def __init__(self):
         super().__init__(
@@ -40,7 +41,7 @@ class Rooms(FakeClient):
             {"id": 2, "name": "閉じた部屋", "state": "closed"},
             {"id": 3, "name": "部屋さん", "state": "open"},
         ]
-        self.members: dict = {1: [ANNA, BEA], 3: []}
+        self.members: dict = {1: [ANNA, BEA], 3: [CHIE]}
         self.refused: set = set()
         self.asked_rooms: set = set()
 
@@ -160,6 +161,73 @@ async def test_messages_passed_over_by_a_named_run_are_saved_by_the_next_full_ru
     assert is_scanned(tmp_path)
 
 
+async def test_messages_of_a_listed_member_who_leaves_after_a_named_run_are_saved(
+    tmp_path,
+):
+    client = Rooms()
+    await run(tmp_path, client, group_ids=[1])
+
+    client.messages += [message(4, 8, 4), message(5, 7, 9)]
+    result, _ = await run(tmp_path, client, group_ids=[1], member_ids=[7])
+    assert result is True
+    client.members[1] = [ANNA]  # Bea leaves the room
+
+    result, _ = await run(tmp_path, client, group_ids=[1])
+    assert result is True
+    assert saved(tmp_path) == {7: [1, 5], 8: [2, 4], OFFICIAL: [3]}
+    assert client.timeline_reads[-1] == {"since_ts": None, "page_delay": 0}
+    assert is_scanned(tmp_path)
+
+
+async def test_named_run_without_new_messages_of_others_keeps_the_scan_mark(tmp_path):
+    client = Rooms()
+    await run(tmp_path, client, group_ids=[1])
+
+    client.messages.append(message(5, 7, 9))
+    result, events = await run(tmp_path, client, group_ids=[1], member_ids=[7])
+
+    assert result is True
+    assert "room_scan_needed_again" not in events
+    assert is_scanned(tmp_path)
+
+
+# --- rooms without a member list ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [{}, {"group_ids": [3]}, {"group_ids": [3], "member_ids": [99]}],
+    ids=["all-rooms", "this-room", "with-a-member"],
+)
+async def test_open_room_without_a_member_list_is_named_as_not_backed_up(
+    tmp_path, asked
+):
+    client = Rooms()
+    client.members[3] = []
+
+    result, events = await run(tmp_path, client, **asked)
+
+    assert result is False
+    assert "room_without_members" in events
+    assert get_string("run_left_rooms_no_members").format("部屋さん") in events
+    assert get_string("run_nothing_matched") not in events
+    not_found = get_string("run_left_members_not_found").format("")
+    assert not any(e.startswith(not_found) for e in events)
+    assert not is_done(events)
+    assert set(saved(tmp_path)) == (set() if asked else {7, 8, OFFICIAL})
+
+
+async def test_refused_room_is_not_also_named_as_without_a_member_list(tmp_path):
+    client = Rooms()
+    client.refused = {3}
+
+    result, events = await run(tmp_path, client)
+
+    assert result is False
+    assert get_string("run_left_rooms").format("部屋さん") in events
+    assert "room_without_members" not in events
+
+
 # --- closed rooms ------------------------------------------------------------
 
 
@@ -207,7 +275,6 @@ async def test_account_with_only_closed_rooms_has_no_rooms(tmp_path):
         {"group_ids": [99]},
         {"member_ids": [99]},
         {"group_ids": [1], "member_ids": [99]},
-        {"group_ids": [3]},  # the room lists no member
     ],
 )
 async def test_nothing_matched_is_said_in_one_line(tmp_path, asked):

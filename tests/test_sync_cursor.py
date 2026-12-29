@@ -7,6 +7,7 @@ the fake client).
 import asyncio
 import json
 
+import pysaka.manager
 import pytest
 from pysaka import Group, SyncManager
 
@@ -32,10 +33,53 @@ def done() -> str:
     return get_string("run_done").strip()
 
 
-def text(message_id: int, day: int) -> dict:
-    row = picture(message_id, day)
+def text(message_id: int, day: int, member_id: int = MEMBER["id"]) -> dict:
+    row = picture(message_id, day, member_id)
     del row["file"]
     return {**row, "type": "text"}
+
+
+def saved_ids(tmp_path, member_id: int) -> list:
+    """Ids of the saved messages of one author; empty without a file."""
+    files = (tmp_path / "out" / HINATA).glob(f"messages/*/{member_id} */messages.json")
+    return [m["id"] for f in files for m in read_json(f)["messages"]]
+
+
+def stored_state(tmp_path) -> dict:
+    return read_json(tmp_path / "out" / HINATA / "sync_state.json")
+
+
+def listed_cursor(tmp_path) -> str:
+    return stored_state(tmp_path)[f"{ROOM['id']}_{MEMBER['id']}"]["last_sync_ts"]
+
+
+def is_scanned(tmp_path) -> bool:
+    return "history_scanned_at" in stored_state(tmp_path).get(f"room_{ROOM['id']}", {})
+
+
+async def scanned_room(tmp_path) -> FakeClient:
+    """A scanned room in which the graduate wrote next, and the listed member last."""
+    client = FakeClient([text(1, day=1)])
+    assert (await run(tmp_path, client))[0] is True
+    assert is_scanned(tmp_path)
+    client.messages += [text(2, 2, GRADUATE), text(3, day=3)]
+    return client
+
+
+def refuse_writes(patched, refused) -> None:
+    """Make the SDK's writes fail for the paths ``refused`` returns True for."""
+    write = SyncManager._atomic_write_json
+
+    def refusing(target, data, **kwargs):
+        return not refused(target) and write(target, data, **kwargs)
+
+    patched.setattr(SyncManager, "_atomic_write_json", staticmethod(refusing))
+
+
+def is_graduates_file(target) -> bool:
+    return target.name == "messages.json" and target.parent.name.startswith(
+        f"{GRADUATE} "
+    )
 
 
 async def run(tmp_path, client):
@@ -146,15 +190,9 @@ async def test_messages_that_could_not_be_saved_leave_the_room_out(
     client = FakeClient([text(1, day=1)])
     assert (await run(tmp_path, client))[0] is True
     client.messages.append(text(2, day=2))
-    write = SyncManager._atomic_write_json
-
-    def refuse_messages(target, data, **kwargs):
-        return target.name != "messages.json" and write(target, data, **kwargs)
 
     with monkeypatch.context() as patched:
-        patched.setattr(
-            SyncManager, "_atomic_write_json", staticmethod(refuse_messages)
-        )
+        refuse_writes(patched, lambda target: target.name == "messages.json")
         result, events, _, _ = await run(tmp_path, client)
     assert result is False
     assert room_left_out(events)
@@ -164,8 +202,122 @@ async def test_messages_that_could_not_be_saved_leave_the_room_out(
     result, events, _, _ = await run(tmp_path, client)  # the next run saves them
     assert result is True
     assert not room_left_out(events)
-    [saved] = (tmp_path / "out" / HINATA).glob("messages/*/7 */messages.json")
-    assert [m["id"] for m in read_json(saved)["messages"]] == [1, 2]
+    assert saved_ids(tmp_path, MEMBER["id"]) == [1, 2]
+
+
+async def test_unsaved_messages_of_an_unlisted_author_have_the_room_read_again(
+    tmp_path, monkeypatch
+):
+    client = await scanned_room(tmp_path)
+
+    with monkeypatch.context() as patched:
+        refuse_writes(patched, is_graduates_file)
+        result, events, _, _ = await run(tmp_path, client)
+    assert result is False
+    assert room_left_out(events)
+    assert saved_ids(tmp_path, MEMBER["id"]) == [1, 3]
+    assert listed_cursor(tmp_path) == "2026-01-03T00:00:00Z"  # past her message
+    assert not is_scanned(tmp_path)
+
+    result, _, _, window = await run(tmp_path, client)
+    assert result is True
+    assert window == {"since_ts": None, "page_delay": 0}
+    assert saved_ids(tmp_path, GRADUATE) == [2]
+    assert is_scanned(tmp_path)
+
+
+async def test_no_listed_cursor_moves_when_the_scan_mark_cannot_be_dropped(
+    tmp_path, monkeypatch
+):
+    client = await scanned_room(tmp_path)
+
+    with monkeypatch.context() as patched:
+        refuse_writes(
+            patched, lambda t: is_graduates_file(t) or t.name == "sync_state.json"
+        )
+        result, events, _, _ = await run(tmp_path, client)
+    assert result is False
+    assert room_left_out(events)
+    assert "room_listed_members_not_synced" in events
+    assert saved_ids(tmp_path, MEMBER["id"]) == [1]
+    assert listed_cursor(tmp_path) == "2026-01-01T00:00:00Z"
+
+    result, _, _, _ = await run(tmp_path, client)
+    assert result is True
+    assert saved_ids(tmp_path, GRADUATE) == [2]
+    assert saved_ids(tmp_path, MEMBER["id"]) == [1, 3]
+
+
+async def test_run_stopped_at_an_unlisted_author_moves_no_listed_cursor(
+    tmp_path, monkeypatch
+):
+    client = await scanned_room(tmp_path)
+    sync_member = SyncManager.sync_member
+
+    async def stopped(self, session, group, member, *args, **kwargs):
+        if member["id"] == GRADUATE:
+            raise asyncio.CancelledError
+        return await sync_member(self, session, group, member, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(SyncManager, "sync_member", stopped)
+        with pytest.raises(asyncio.CancelledError):
+            await run(tmp_path, client)
+    assert listed_cursor(tmp_path) == "2026-01-01T00:00:00Z"
+
+    result, _, _, _ = await run(tmp_path, client)
+    assert result is True
+    assert saved_ids(tmp_path, GRADUATE) == [2]
+    assert saved_ids(tmp_path, MEMBER["id"]) == [1, 3]
+
+
+async def test_unlisted_authors_are_synced_before_the_listed_members(
+    tmp_path, monkeypatch
+):
+    client = FakeClient([text(1, day=1), text(2, 2, GRADUATE)])
+    sync_member = SyncManager.sync_member
+    order = []
+
+    async def noted(self, session, group, member, *args, **kwargs):
+        order.append(member["id"])
+        return await sync_member(self, session, group, member, *args, **kwargs)
+
+    monkeypatch.setattr(SyncManager, "sync_member", noted)
+
+    await run(tmp_path, client)  # the first run scans the room
+    assert order == [GRADUATE, MEMBER["id"]]
+
+    order.clear()
+    client.messages += [text(3, 3, GRADUATE), text(4, day=4)]
+    await run(tmp_path, client)
+    assert order == [GRADUATE, MEMBER["id"]]
+
+
+async def test_one_message_that_could_not_be_stored_leaves_the_room_out(
+    tmp_path, monkeypatch
+):
+    client = FakeClient([text(1, day=1)])
+    assert (await run(tmp_path, client))[0] is True
+    client.messages += [text(2, day=2), text(3, day=3)]
+    normalize = pysaka.manager.normalize_message
+
+    def failing_for_2(message):
+        if message["id"] == 2:
+            raise ValueError("unexpected row")
+        return normalize(message)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(pysaka.manager, "normalize_message", failing_for_2)
+        result, events, _, _ = await run(tmp_path, client)
+    assert saved_ids(tmp_path, MEMBER["id"]) == [1, 3]
+    assert result is False
+    assert room_left_out(events)
+    assert "room_archive_incomplete" in events
+
+    result, events, _, _ = await run(tmp_path, client)
+    assert result is True
+    assert "room_archive_incomplete" not in events
+    assert saved_ids(tmp_path, MEMBER["id"]) == [1, 2, 3]
 
 
 async def test_member_without_messages_is_not_reported_as_unsaved(tmp_path):
