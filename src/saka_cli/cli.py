@@ -327,6 +327,35 @@ def _old_data_dir() -> Path:
     return Path.home() / ".local" / "share" / OLD_STORE_NAME
 
 
+def _refuse_unasked_file_keyring() -> None:
+    """Keep ``keyring`` from choosing a store of ``keyrings.alt`` by itself.
+
+    ``keyring`` does so where no system keyring works, and the sign-in would then be
+    in a file that nobody agreed to. A keyring that refuses everything takes its
+    place: the SDK then says that there is none, or uses the plaintext store itself
+    when ``PYSAKA_ALLOW_PLAINTEXT_KEYRING`` allows it.
+
+    Has to run once, before anything opens a store: later it would undo the SDK's
+    choice.
+    """
+    import keyring
+
+    try:
+        from keyring.backends import fail
+
+        in_use: Any = keyring.get_keyring()
+        # A chain writes to its first keyring.
+        chain = getattr(in_use, "backends", None)
+        module = type(chain[0] if chain else in_use).__module__
+        replaced = f"{module}.".startswith("keyrings.alt.")
+        if replaced:
+            keyring.set_keyring(fail.Keyring())
+    except Exception as e:
+        logger.debug("keyring_choice_failed", error_type=type(e).__name__)
+    else:
+        logger.debug("keyring_choice", module=module, replaced=replaced)
+
+
 def _signin_stores() -> tuple[list, bool]:
     """The keyrings a sign-in can be in, the plaintext one of ``keyrings.alt`` first.
 
@@ -1189,8 +1218,8 @@ class SakaCLI:
         Returns:
             False when something was left out (the member list, part of a
             member's blog or a post could not be read, a post could not be saved,
-            or a picture of a saved post has no file), True otherwise. A post
-            removed from the site is reported but does not count.
+            or a picture of a saved post has no file), True otherwise. A post or a
+            picture removed from the site is reported but does not count.
         """
         import aiohttp
         from pysaka.blog import get_scraper
@@ -1300,15 +1329,17 @@ class SakaCLI:
 
             unsaved: list[str] = []  # Ids of the posts that could not be saved
             missing_pictures = 0  # Pictures of saved posts without a file
+            gone_pictures = 0  # The same, no longer on the site
 
             async def download_task(task_data, pbar):
-                nonlocal missing_pictures
+                nonlocal missing_pictures, gone_pictures
                 entry, m_id, m_name = task_data
                 async with dl_sem:
                     missing: list[str] = []
+                    gone: list[str] = []
                     try:
                         await self._save_blog_html(
-                            session, entry, m_id, m_name, scraper, missing
+                            session, entry, m_id, m_name, scraper, missing, gone
                         )
                     except Exception as e:  # cancellation is not an Exception
                         # One bad post must not end the others' download.
@@ -1320,6 +1351,7 @@ class SakaCLI:
                         )
                     else:
                         missing_pictures += len(missing)
+                        gone_pictures += len(gone)
                     pbar.update(1)
 
             with tqdm(
@@ -1329,12 +1361,17 @@ class SakaCLI:
             ) as dl_pbar:
                 await asyncio.gather(*[download_task(t, dl_pbar) for t in all_tasks])
 
-            return not self._log_left_out(
+            complete = not self._log_left_out(
                 blogs=incomplete,
                 posts=sum(unread_posts),
                 unsaved=len(unsaved),
                 pictures=missing_pictures,
             )
+            if gone_pictures:  # as with a post removed from the site
+                logger.info(
+                    get_string("run_note_blog_pictures_gone").format(gone_pictures)
+                )
+            return complete
 
     @staticmethod
     def _log_left_out(
@@ -1455,6 +1492,7 @@ class SakaCLI:
         member_name: str,
         scraper,
         missing_pictures: list[str],
+        gone_pictures: list[str],
     ) -> Path:
         """
         Save a blog entry as HTML with downloaded images.
@@ -1466,6 +1504,8 @@ class SakaCLI:
             missing_pictures: Gets the address of every picture that has no file
                 afterwards, neither from this run nor from an earlier one. The page
                 keeps the address of such a picture on the site.
+            gone_pictures: The same for the pictures among them that the site no longer
+                has (404 or 410); these are not in ``missing_pictures``.
 
         Returns:
             Path to the saved directory.
@@ -1518,6 +1558,9 @@ class SakaCLI:
                     logger.debug(
                         "blog_picture_of_earlier_run_kept", post_id=entry.id, **problem
                     )
+                elif problem.get("status") in (404, 410):
+                    gone_pictures.append(img_url)
+                    logger.info("blog_picture_gone", post_id=entry.id, **problem)
                 else:
                     missing_pictures.append(img_url)
                     logger.warning(
@@ -2874,6 +2917,7 @@ def _start(
         SettingsError: The settings cannot be read or saved.
     """
     blog_members_cache = None
+    _refuse_unasked_file_keyring()
 
     # Interactive Mode overrides
     # Enable if explicitly requested OR implicitly if no service specified (and not cleanup)

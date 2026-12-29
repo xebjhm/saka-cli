@@ -49,6 +49,8 @@ class FakePlaintextKeyring(FakeKeyring):
     first entry written. ``fake_keyrings`` sets both for each test.
     """
 
+    __module__ = "keyrings.alt.file"  # as the real one
+
     entries: dict = {}
     file_path = ""
 

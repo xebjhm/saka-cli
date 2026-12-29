@@ -34,14 +34,17 @@ class Answer:
 
 
 class Site:
-    """An HTTP session that hands over every picture except the refused ones."""
+    """An HTTP session that hands over every picture.
 
-    def __init__(self, refused=(), body=b"picture"):
-        self.refused = set(refused)
+    Except the ``refused`` ones (403) and those in ``gone``, a status for each.
+    """
+
+    def __init__(self, refused=(), body=b"picture", gone=None):
+        self.answers = {**dict.fromkeys(refused, 403), **(gone or {})}
         self.body = body
 
     def get(self, url):
-        return Answer(403 if url in self.refused else 200, self.body)
+        return Answer(self.answers.get(url, 200), self.body)
 
     async def __aenter__(self):
         return self
@@ -67,7 +70,7 @@ def _nogizaka_post(text):
 async def _page(tmp_path, group, entry, site):
     cli = SakaCLI(output_dir=str(tmp_path), group=group)
     scraper = get_scraper(group, site)
-    folder = await cli._save_blog_html(site, entry, "1", "テスト", scraper, [])
+    folder = await cli._save_blog_html(site, entry, "1", "テスト", scraper, [], [])
     return folder, (folder / "index.html").read_text(encoding="utf-8")
 
 
@@ -162,13 +165,16 @@ async def _back_up(tmp_path, entry, site):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["refused", "not-written"])
+@pytest.mark.parametrize("failure", ["refused", "gone", "not-written"])
 async def test_a_picture_of_an_earlier_run_is_kept(tmp_path, failure):
     entry = _nogizaka_post('<img src="/files/a.jpg">')
     await _back_up(tmp_path, entry, Site())
 
     if failure == "refused":
         site = Site(refused=[f"{NOGI}/files/a.jpg"])
+        result, lines, page = await _back_up(tmp_path, entry, site)
+    elif failure == "gone":
+        site = Site(gone={f"{NOGI}/files/a.jpg": 404})
         result, lines, page = await _back_up(tmp_path, entry, site)
     else:
         disk_full = OSError(errno.ENOSPC, "no space")
@@ -177,6 +183,7 @@ async def test_a_picture_of_an_earlier_run_is_kept(tmp_path, failure):
 
     assert result is True
     assert get_string("run_done_partial") not in lines
+    assert get_string("run_note_blog_pictures_gone").format(1) not in lines
     assert '<img src="./images/img_0.jpg">' in page.read_text(encoding="utf-8")
     pictures = {p.name: p.read_bytes() for p in (page.parent / "images").iterdir()}
     assert pictures == {"img_0.jpg": b"picture"}
@@ -208,3 +215,28 @@ async def test_an_empty_answer_is_not_a_saved_picture(tmp_path):
     assert result is False
     assert get_string("run_left_blog_pictures").format(1) in lines
     assert '<img src="/files/a.jpg">' in page.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_pictures_the_site_has_removed_are_said_but_do_not_count(tmp_path):
+    entry = _nogizaka_post('<img src="/files/a.jpg"><img src="/files/b.jpg">')
+    site = Site(gone={f"{NOGI}/files/a.jpg": 404, f"{NOGI}/files/b.jpg": 410})
+
+    result, lines, _ = await _back_up(tmp_path, entry, site)
+
+    assert result is True
+    assert lines.count("blog_picture_gone") == 2
+    assert get_string("run_note_blog_pictures_gone").format(2) in lines
+    assert get_string("run_done_partial") not in lines
+
+
+@pytest.mark.asyncio
+async def test_a_removed_and_a_refused_picture_are_counted_apart(tmp_path):
+    entry = _nogizaka_post('<img src="/files/a.jpg"><img src="/files/b.jpg">')
+    site = Site(refused=[f"{NOGI}/files/a.jpg"], gone={f"{NOGI}/files/b.jpg": 404})
+
+    result, lines, _ = await _back_up(tmp_path, entry, site)
+
+    assert result is False
+    assert get_string("run_left_blog_pictures").format(1) in lines
+    assert get_string("run_note_blog_pictures_gone").format(1) in lines
