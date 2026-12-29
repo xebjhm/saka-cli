@@ -22,13 +22,13 @@ are coming from 0.1.1 (`pyhako-cli`), read the first five entries below, or
 - **Saved messages, media and blogs are kept and continued.** Use the same
   output folder as before: the first run reads each room once from the
   beginning, merges what it finds into the saved files and fetches only the
-  files that are missing. This first run is paced to stay within the service's
-  rate limit, so it takes a while.
+  files that are missing. This first run, and usually the one after it, are
+  paced to stay within the service's rate limit, so they take a while.
 - **Each service keeps its own record of what was backed up,** inside its own
   folder. The old `sync_state.json` at the top of the output folder is no
   longer used and may be deleted.
 - **A computer without a keyring no longer keeps the sign-in in a plain file
-  by itself.** The tool stops and says so. Setting
+  by itself.** The tool stops and names the way out. Setting
   `PYSAKA_ALLOW_PLAINTEXT_KEYRING=1` allows the plain file again; the README
   says when that is reasonable.
 - **The exit code tells you when a backup is not complete.** It is 1 when
@@ -52,16 +52,19 @@ are coming from 0.1.1 (`pyhako-cli`), read the first five entries below, or
   removed, and ends with exit code 1 when something could not be removed.
 - **With `--interactive`, the values of `-s`, `-o` and `--include-offline` are
   the wizard's defaults.** Before, pressing Enter chose Nogizaka46 whatever
-  `-s` said.
+  `-s` said. `-g` and `-m` are not used when the wizard runs, because it
+  asks which members to back up.
 - Needs `pysaka` 0.5.x.
 
 ### Added
 - **Everyone who wrote in a room is saved,** not only the members the room
   lists today: members who have left it, and the room's own announcements.
   The first run reads each room's whole history once for this.
-- **The first full read is paced for the service's rate limit.** If the
-  service still answers "too many requests", the run starts no further rooms,
-  keeps what it has, and the next run goes on from there.
+- **A read that goes far back is paced for the service's rate limit.** That
+  is the first run of a service, and usually the one after it, which reads
+  the same stretch once more to check that the files arrived. If the service
+  still answers "too many requests", the run starts no further rooms, keeps
+  what it has, and the next run goes on from there.
 
 ### Fixed
 - **A picture, video or voice file that could not be downloaded is asked for
@@ -77,6 +80,12 @@ are coming from 0.1.1 (`pyhako-cli`), read the first five entries below, or
   member's blog was cut short without a word.
 - **Rooms the service has closed no longer end in an error.** They are skipped,
   and a closed room asked for with `-g` is named as not backed up.
+- **A room whose member list could not be read is named in the closing
+  lines,** instead of being passed over without a word.
+- **Messages of someone who has left a room are no longer lost when their
+  save fails or the run is stopped half-way.** The next run reads that room
+  in full again. The same holds for a member passed over by `-m` who leaves
+  the room before the next full run.
 - **An ID that matches nothing is said on screen.** A value of `-g` or `-m`
   that is not a number gives a short usage message instead of an error trace,
   and an ID that is not in your account is named in the closing lines.
@@ -93,8 +102,16 @@ are coming from 0.1.1 (`pyhako-cli`), read the first five entries below, or
   keyring and a lost connection each get their own line.
 - **Ctrl+C or a closed input at a question ends with one line** instead of an
   error trace. A damaged settings file is reported and left as it is.
+- **A slip while typing member numbers in the wizard is asked again.**
+  Before, it started a backup of everybody.
+- **Error lines no longer print raw error text,** which could contain a
+  folder path or an address. They show the kind of error and a code.
 - **Saved blog pages show their pictures from the local folder,** including
   Nogizaka46 posts that refer to them with an address relative to the site.
+- **A blog picture that could not be saved is counted.** The closing lines
+  give the number and the exit code is 1. A picture saved by an earlier run
+  is kept when it cannot be downloaded again, and a picture the site has
+  removed is only reported.
 - **A blog post without a date no longer stops the blog backup.** It is saved
   in a folder named `undated_<id>`, and its page has no date line. A post that
   cannot be saved is counted as left out, and the other posts are still saved.

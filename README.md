@@ -97,7 +97,8 @@ either.
 ./saka-cli -s hinatazaka46
 ```
 
-With `--interactive`, the values of `-s`, `-o` and `--include-offline` become the wizard's defaults:
+With `--interactive`, the values of `-s`, `-o` and `--include-offline` become the wizard's defaults. `-g` and `-m`
+are not used when the wizard runs: it asks which members to back up.
 ```bash
 ./saka-cli -s hinatazaka46 --interactive
 ```
@@ -124,9 +125,16 @@ With `--interactive`, the values of `-s`, `-o` and `--include-offline` become th
 ./saka-cli -s nogizaka46 -g 12 -m 34,56
 ```
 - IDs are numbers, separated by commas or spaces. A repeated `-g` or `-m` adds to the list.
-- With `-m`, only the named members are saved. A later run without `-m` reads those rooms in full once, to save
-  what the other authors of the room wrote.
+- With `-m`, only the named members are saved. When somebody else wrote in such a room in the meantime, the next
+  run without `-m` reads that room in full once, to save what the others wrote.
 - An ID that matches nothing is named in the closing lines, and the exit code is `1`.
+
+**How long a run takes.** The first run of a service reads every room from the beginning, one room at a time and
+with a pause between requests, to stay within the service's rate limit. The run after it usually reads the same
+stretch once more, to check that the files of the first run arrived, and is paced the same way. After that a run
+reads only what is new. The tool says so when a paced read starts. If the service still answers "too many
+requests", the run keeps what it has, starts no further rooms and ends with exit code `1`; the next run goes on
+from there.
 
 If a stored sign-in is no longer accepted, the sign-in window opens again, also in a run without questions. When the
 service or the network cannot be reached, the window stays closed and the run ends with one line.
@@ -146,7 +154,9 @@ asked once.
 ./saka-cli -s nogizaka46 --blog -m 55387,55390
 ```
 
-Every run reads all posts again and overwrites the saved ones.
+Every run reads all posts again and overwrites the saved ones. A picture that cannot be downloaded this time is
+kept from the earlier run. A picture or a post that the site has removed is reported for information and does
+not change the exit code.
 
 ### 4. Cleanup
 ```bash
@@ -170,13 +180,15 @@ is `1`.
 | `1` | Something was refused, failed or left out in this run, or the run could not start. The closing lines say what. |
 | `2` | The command line was not understood, for example a value of `-g` or `-m` that is not a number. |
 
-`1` covers, among others: a room or a file that could not be read or saved; an ID given with `-g` or `-m` that
-matches nothing, or a room given with `-g` that is closed; no keyring; a sign-in that did not finish; terms not
+`1` covers, among others: a room or a file that could not be read or saved; a room whose member list could not
+be read; an ID given with `-g` or `-m` that matches nothing, or a room given with `-g` that is closed; no keyring; a sign-in that did not finish; terms not
 accepted; a question that cannot be asked because nobody can answer it (a scheduled job); settings that cannot be
-read or saved; a cleanup that left something behind.
+read or saved; a blog picture that could not be saved and is not there from an earlier run; a cleanup that left
+something behind.
 
-Limits: a blog picture that could not be downloaded is not counted. A damaged record of earlier backups is
-reported and replaced by a new one, without changing the exit code.
+Limits: a damaged record of earlier backups is reported and replaced by a new one, without changing the exit
+code. A message in a form the tool cannot store is reported by the run that meets it; when its author is no
+longer in the room's member list, later runs do not report it again.
 
 ## Where things are kept
 
@@ -215,7 +227,8 @@ Version 0.1.1 was published as `pyhako-cli`. Version 0.2.0 has a new name and ke
   sign-in are not read. Until you have done this once in a terminal, a scheduled job ends with exit code `1`.
 - **Your saved messages, media and blogs are kept and continued.** Use the same output folder as before. The
   first run reads every room once from the beginning and merges what it finds into the saved files; only files
-  that are missing are fetched. This first run is slow on purpose, to stay within the service's rate limit.
+  that are missing are fetched. This first run, and usually the one after it, are slow on purpose: see
+  "How long a run takes" above.
 - **The old record `sync_state.json` at the top of the output folder is no longer used.** Each service now has its
   own, inside its folder. You may delete the old one.
 - **A computer without a keyring no longer falls back to a plain file by itself.** See
@@ -239,8 +252,9 @@ in your home folder instead. Only do this on a computer that nobody else can rea
 ```bash
 PYSAKA_ALLOW_PLAINTEXT_KEYRING=1 ./saka-cli -s nogizaka46
 ```
-The variable has to be set for every run, also in a scheduled job. Remember that the sign-in window still needs a
-desktop session.
+The variable has to be set for every run, also in a scheduled job. A file store is used only with this variable,
+also when the `keyring` library is configured for one. Remember that the sign-in window still needs a desktop
+session.
 
 ## License
 MIT
