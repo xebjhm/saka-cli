@@ -68,20 +68,23 @@ hotfix/crash-on-startup
 
 ## Development Setup
 
-1. **Clone the repository**:
+1. **Clone the repository**, with `pysaka` next to it (`pyproject.toml` uses `../pysaka` as an editable
+   source):
    ```bash
+   git clone https://github.com/xebjhm/pysaka.git
    git clone https://github.com/xebjhm/saka-cli.git
    cd saka-cli
    ```
 
-2. **Install dependencies** using `uv`:
+2. **Install dependencies** using `uv` (Python 3.11 or later):
    ```bash
    uv sync
+   # Without a pysaka checkout: uv sync --no-sources
    ```
 
 3. **Run the CLI** (development mode):
    ```bash
-   uv run python -m saka_cli
+   uv run saka-cli
    ```
 
 4. **Run Tests**:
@@ -158,8 +161,8 @@ docs: update CLI usage examples
 
 Run the CLI directly:
 ```bash
-uv run python -m saka_cli --help
-uv run python -m saka_cli -s hinatazaka46
+uv run saka-cli --help
+uv run saka-cli -s hinatazaka46
 ```
 
 ### Build Executable
@@ -173,9 +176,9 @@ uv run python scripts/build_local.py
 
 Smoke test the executable:
 ```bash
-uv run python scripts/test_build.py
-# Or directly:
-./dist/saka-cli --help
+uv run python scripts/verify_build.py --skip-build
+# Or directly (the name carries the version and the platform):
+./dist/saka-cli-0.2.0-linux --help
 ```
 
 ### Run All Tests
@@ -209,7 +212,7 @@ uv run mypy .
 3. **Test the build** (for CLI changes):
    ```bash
    uv run python scripts/build_local.py
-   uv run python scripts/test_build.py
+   uv run python scripts/verify_build.py --skip-build
    ```
 
 4. **Update CHANGELOG.md** under `[Unreleased]`

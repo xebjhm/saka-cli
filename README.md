@@ -1,6 +1,6 @@
-# pysaka CLI
+# saka-cli
 
-> Seamlessly scrape, archive, and manage your Sakamichi Series messages.
+> Back up your Sakamichi Series messages and the official member blogs from a terminal.
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -10,7 +10,8 @@
 > [!CAUTION]
 > **Use at your own risk.**
 > By using this software, you acknowledge and agree to the Terms of Service below.
-> **Automated Usage:** If you run this tool in an automated environment (CI/CD, Scripts), you are implicitly agreeing to these terms.
+> The tool asks you to accept them once for each service, in a terminal. A scheduled job cannot answer that
+> question: it ends with exit code `1` until you have accepted them in a terminal.
 
 ### 規約 / Terms of Service Ref.
 
@@ -29,133 +30,217 @@ The following are excerpts from the official Terms of Service. Please refer to t
 
 
 ## Features
-- **Multi-Group Support**: Nogizaka46, Hinatazaka46, and Sakurazaka46.
-- **Message Backup**: Download messages, images, videos, and voice clips.
-- **Blog Backup**: Backup official member blogs (HTML + images) for all groups.
-- **Resilient**: Auto-retry, persistent sessions, and robust error handling.
-- **Secure**: Local token storage (System Keyring).
-- **Multi-Language**: English, Japanese, Traditional Chinese, and Simplified Chinese.
+- **Three services**: Nogizaka46, Sakurazaka46 and Hinatazaka46.
+- **Message backup**: messages, pictures, videos and voice clips of the members you subscribe to.
+- **Blog backup**: the official member blogs (HTML and pictures) of all three groups.
+- **Picks up where it stopped**: a later run reads only what is new, and asks again for a file that could not be
+  saved before.
+- **Tells you what is missing**: the closing lines list what a run left out, and the exit code says the same.
+- **Sign-in kept in the system keyring**, shared with SakaDesk on the same computer.
+- **Five languages**: English, Japanese, Traditional Chinese, Simplified Chinese and Cantonese.
 
 ## Installation
 
-### 1. Download Binary
-Download the latest executable for your operating system from the **[Releases Page](../../releases)**.
+### 1. Download the binary
+Download the file for your system from the **[Releases Page](../../releases)**.
 
-Binary naming convention: `saka-cli-{version}-{platform}`
-- **Windows**: `saka-cli-X.Y.Z-windows.exe`
-- **Linux**: `saka-cli-X.Y.Z-linux`
+The file is named `saka-cli-{version}-{platform}`:
+- **Windows**: `saka-cli-0.2.0-windows.exe`
+- **Linux**: `saka-cli-0.2.0-linux`
 
-Example for v0.1.1:
-- `saka-cli-0.1.1-windows.exe`
-- `saka-cli-0.1.1-linux`
+Version 0.1.1 was named `pyhako-cli`. If you are coming from it, read
+[Coming from 0.1.1](#coming-from-011) first.
 
 ### 2. Run
-No installation required. Just double-click the file or run it from your terminal.
+Nothing to install. Double-click the file, or run it from a terminal. On Linux, make it executable once:
+`chmod +x saka-cli-0.2.0-linux`.
+
+Google Chrome is needed for the sign-in. On Linux the tool installs it when it is missing: this works on Ubuntu
+and Debian and asks for your administrator password. On Windows and macOS, install Chrome yourself. The sign-in
+window needs a desktop session.
 
 ## Quick Start
-New to CLI tools? Just run the executable without arguments to start the **Interactive Wizard**:
+Run the file without arguments to start the **wizard**:
 
 ```bash
-# Windows (example for v0.1.1)
-.\saka-cli-0.1.1-windows.exe
+# Windows
+.\saka-cli-0.2.0-windows.exe
 
-# Linux (example for v0.1.1)
-./saka-cli-0.1.1-linux
+# Linux
+./saka-cli-0.2.0-linux
 ```
 
-The wizard will guide you through:
-1.  Selecting your Service (e.g., Nogizaka46).
-2.  Logging in via Browser.
-3.  Choosing download locations.
+The wizard asks for, in this order:
+1.  The language. Skipped when `--lang` is given, and when your system or an earlier answer already chose a
+    language other than English.
+2.  The service, for example Nogizaka46.
+3.  Your agreement to the Terms of Service (once for each service).
+4.  The output folder.
+5.  Messages or official blogs.
+6.  For messages: whether past subscriptions are included. If you are not signed in yet, the sign-in window
+    opens here. Then you choose the members, or press Enter for all of them.
 
-## Advanced Usage (Batch Mode)
-For power users and automation (CI/CD, Cron).
+After the last question the backup starts.
 
-### 1. Setup & Authentication
-Perform a one-time login for a specific group.
+> In the examples below `./saka-cli` stands for the file you downloaded, for example `./saka-cli-0.2.0-linux` or
+> `.\saka-cli-0.2.0-windows.exe`.
+
+## Advanced Usage (without questions)
+For scripts and scheduled jobs. A run asks no questions when `-s` is given and `--interactive` is not. Without `-s`
+the wizard starts.
+
+### 1. First run in a terminal
+Run the tool once in a terminal for each service, to accept the terms and sign in. A scheduled job cannot do
+either.
 ```bash
-# Setup for Nogizaka46 (Default)
-./saka-cli -s nogizaka46 --interactive
+./saka-cli -s nogizaka46
+./saka-cli -s hinatazaka46
+```
 
-# Setup for Hinatazaka46
+With `--interactive`, the values of `-s`, `-o` and `--include-offline` become the wizard's defaults:
+```bash
 ./saka-cli -s hinatazaka46 --interactive
 ```
 
-### 2. Scraping
-**Basic Sync (All subscribed members):**
+### 2. Message backup
+**All members you subscribe to:**
 ```bash
 ./saka-cli -s nogizaka46
 ```
 
-**Include Expired/Inactive Members:**
+**Past subscriptions too:**
 ```bash
 ./saka-cli -s nogizaka46 --include-offline
 ```
 
-**Target Specific Members:**
+**Another output folder** (the default is `output` in the folder you run the tool from):
 ```bash
-# Sync specific Group ID and Member IDs
-./saka-cli -g 12 -m 34,56
+./saka-cli -s nogizaka46 -o /path/to/backup
 ```
 
-### 3. Cleanup
-Remove all local authentication data and tokens.
+**Only some rooms or members:**
+```bash
+# Room (group) 12, members 34 and 56 only
+./saka-cli -s nogizaka46 -g 12 -m 34,56
+```
+- IDs are numbers, separated by commas or spaces. A repeated `-g` or `-m` adds to the list.
+- With `-m`, only the named members are saved. A later run without `-m` reads those rooms in full once, to save
+  what the other authors of the room wrote.
+- An ID that matches nothing is named in the closing lines, and the exit code is `1`.
+
+If a stored sign-in is no longer accepted, the sign-in window opens again, also in a run without questions. When the
+service or the network cannot be reached, the window stays closed and the run ends with one line.
+
+### 3. Official blog backup
+Backs up member blogs (HTML and pictures) from the official websites. No sign-in is needed; the terms are still
+asked once.
+
+**In the wizard:** choose your group, then `Official Blog Backup`.
+
+**Without questions:**
+```bash
+# All members of a group
+./saka-cli -s hinatazaka46 --blog
+
+# Some members: the numeric IDs the official site uses, exactly as it writes them
+./saka-cli -s nogizaka46 --blog -m 55387,55390
+```
+
+Every run reads all posts again and overwrites the saved ones.
+
+### 4. Cleanup
 ```bash
 ./saka-cli --cleanup
 ```
+After one question, this removes:
+- the stored sign-ins of all services. **SakaDesk on the same computer uses the same sign-ins and is signed out
+  too;**
+- the browser session used for the sign-in;
+- the settings files of this tool;
+- what version 0.1.1 left behind: its stored sign-ins, its browser session and its settings files. Other files in
+  its folder stay.
 
-### 4. Official Blog Backup (All Groups)
-Backup member blogs (HTML + Images) from the official website. No account/subscription required.
-
-**Supported Groups:**
-- Nogizaka46
-- Sakurazaka46
-- Hinatazaka46
-
-**Interactive Mode:**
-Select your group -> `Official Blog Backup` in the wizard.
-
-**Batch Mode:**
-```bash
-# Backup specific members (ID from official site)
-./saka-cli -s nogizaka46 --blog -m member_code1,member_code2
-
-# Backup ALL members for a group
-./saka-cli -s hinatazaka46 --blog
-
-# Sakurazaka46 example
-./saka-cli -s sakurazaka46 --blog
-```
-
-> **Note**: Replace `./saka-cli` with the actual binary name (e.g., `./saka-cli-0.1.1-linux` or `.\saka-cli-0.1.1-windows.exe`)
+The output folder is never touched. If something could not be removed, the closing line names it and the exit code
+is `1`.
 
 ### Exit code
-`1` means that something was refused or failed in this run, or that the backup could not start (for example
-no keyring, sign-in did not finish, or the terms were not accepted). The closing lines say what was left out, or show the error.
+| Code | Meaning |
+|---|---|
+| `0` | The backup is complete. Also: the account has no rooms to back up, or the run was stopped with Ctrl+C. |
+| `1` | Something was refused, failed or left out in this run, or the run could not start. The closing lines say what. |
+| `2` | The command line was not understood, for example a value of `-g` or `-m` that is not a number. |
 
-Limits: a blog picture that could not be downloaded is not counted, and a run stopped with Ctrl+C exits `0`.
+`1` covers, among others: a room or a file that could not be read or saved; an ID given with `-g` or `-m` that
+matches nothing, or a room given with `-g` that is closed; no keyring; a sign-in that did not finish; terms not
+accepted; a question that cannot be asked because nobody can answer it (a scheduled job); settings that cannot be
+read or saved; a cleanup that left something behind.
 
-## Configuration
-Configuration is stored in `config_{group}.json` in the current working directory.
-- `auth_data/`: Browser context and cookies.
-- `output/`: Downloaded images, videos, and voice messages.
+Limits: a blog picture that could not be downloaded is not counted. A damaged record of earlier backups is
+reported and replaced by a new one, without changing the exit code.
 
-## Linux Support & Troubleshooting
+## Where things are kept
 
-saka-cli uses the system keyring to securely store authentication tokens.
+### Output folder
+```
+<output>/
+  <service name>/                 for example 日向坂46
+    messages/<room>/<member>/     messages.json and the media of each member
+    blogs/<member>/<date>_<id>/   one folder per blog post
+    sync_state.json               the record of what was already backed up
+```
+Each service has its own folder and its own record. SakaDesk keeps its data in the same layout: do not point `-o`
+at SakaDesk's data folder while SakaDesk is running, because both programs would write the same files.
 
-### 1. Standard Desktop (GNOME/KDE)
-Ensure `gnome-keyring` is installed and unlocked:
+### Settings and sign-in
+The settings are in your user data folder, not next to the program:
+
+| System | Folder |
+|---|---|
+| Windows | `%APPDATA%\pysaka` |
+| macOS | `~/Library/Application Support/pysaka` |
+| Linux | `~/.local/share/pysaka` |
+
+- `config_<service>.json`: whether you accepted the terms, and where the browser session is.
+- `cli_preferences.json`: the language you chose.
+- `auth_data/`: the browser session of the sign-in.
+
+The sign-in itself is in the system keyring, not in these files.
+
+## Coming from 0.1.1
+Version 0.1.1 was published as `pyhako-cli`. Version 0.2.0 has a new name and keeps its settings in a new place.
+
+- **The program has a new name.** Scripts and scheduled jobs that call `pyhako-cli` need the new file name. The
+  name now contains the version, so it changes with every release.
+- **You are asked to accept the terms, choose the language and sign in again.** The old settings and the old
+  sign-in are not read. Until you have done this once in a terminal, a scheduled job ends with exit code `1`.
+- **Your saved messages, media and blogs are kept and continued.** Use the same output folder as before. The
+  first run reads every room once from the beginning and merges what it finds into the saved files; only files
+  that are missing are fetched. This first run is slow on purpose, to stay within the service's rate limit.
+- **The old record `sync_state.json` at the top of the output folder is no longer used.** Each service now has its
+  own, inside its folder. You may delete the old one.
+- **A computer without a keyring no longer falls back to a plain file by itself.** See
+  [Linux and keyrings](#linux-and-keyrings).
+- **`--cleanup` removes what 0.1.1 stored** (sign-ins, browser session, settings files). Until you run it, they
+  stay on disk.
+
+## Linux and keyrings
+
+saka-cli keeps the sign-in in the system keyring.
+
+### 1. Desktop (GNOME/KDE)
+Make sure `gnome-keyring` is installed and unlocked:
 ```bash
 sudo apt-get install gnome-keyring
 ```
 
-### 2. Headless / Server / WSL
-If you see **"Prompt dismissed"** or **"No recommended backend"** errors, your environment lacks a GUI prompt to unlock the keyring.
-
-**Solution**: Install `keyring` and `keyrings.alt` locally if using the Python version, OR if using the binary, it should handle fallback automatically if built correctly.
-
-*Note: The CLI attempts to auto-detect this and fallback to a file-based keyring.*
+### 2. Server, WSL, or no keyring
+Without a keyring the tool stops and says so. You can allow it to keep the sign-in in a plain, unencrypted file
+in your home folder instead. Only do this on a computer that nobody else can read:
+```bash
+PYSAKA_ALLOW_PLAINTEXT_KEYRING=1 ./saka-cli -s nogizaka46
+```
+The variable has to be set for every run, also in a scheduled job. Remember that the sign-in window still needs a
+desktop session.
 
 ## License
 MIT
