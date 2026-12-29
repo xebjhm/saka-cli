@@ -9,8 +9,9 @@ from pysaka import ApiError, Group
 
 from saka_cli.strings import get_string
 from test_service_folder import HINATA, FakeClient, back_up, files_in, read_json
+from test_sync_cursor import refuse_writes
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("january")]
 
 ANNA = {"id": 7, "name": "アンナ"}
 BEA = {"id": 8, "name": "ベア"}
@@ -189,6 +190,53 @@ async def test_named_run_without_new_messages_of_others_keeps_the_scan_mark(tmp_
     assert result is True
     assert "room_scan_needed_again" not in events
     assert is_scanned(tmp_path)
+
+
+# --- a listed member whose messages could not be saved ------------------------
+
+
+def is_beas_file(target) -> bool:
+    return target.name == "messages.json" and target.parent.name.startswith("8 ")
+
+
+async def test_unsaved_messages_of_a_listed_member_who_then_leaves_are_saved(
+    tmp_path, monkeypatch
+):
+    client = Rooms()
+    await run(tmp_path, client, group_ids=[1])
+    client.messages += [message(4, 8, 4), message(5, 7, 9)]
+
+    with monkeypatch.context() as patched:
+        refuse_writes(patched, is_beas_file)
+        result, _ = await run(tmp_path, client, group_ids=[1])
+    assert result is False
+    client.members[1] = [ANNA]  # Bea leaves the room
+
+    result, _ = await run(tmp_path, client, group_ids=[1])
+    assert result is True
+    assert saved(tmp_path) == {7: [1, 5], 8: [2, 4], OFFICIAL: [3]}
+    assert client.timeline_reads[-1] == {"since_ts": None, "page_delay": 0}
+    assert is_scanned(tmp_path)
+
+
+async def test_later_listed_members_wait_when_the_scan_mark_cannot_be_dropped(
+    tmp_path, monkeypatch
+):
+    client = Rooms()
+    client.members[1] = [BEA, ANNA]
+    await run(tmp_path, client, group_ids=[1])
+    client.messages += [message(4, 8, 4), message(5, 7, 9)]
+
+    with monkeypatch.context() as patched:
+        refuse_writes(patched, lambda t: is_beas_file(t) or t.name == "sync_state.json")
+        result, events = await run(tmp_path, client, group_ids=[1])
+    assert result is False
+    assert "room_listed_members_not_synced" in events
+    assert saved(tmp_path) == {7: [1], 8: [2], OFFICIAL: [3]}
+
+    result, _ = await run(tmp_path, client, group_ids=[1])
+    assert result is True
+    assert saved(tmp_path) == {7: [1, 5], 8: [2, 4], OFFICIAL: [3]}
 
 
 # --- rooms without a member list ---------------------------------------------

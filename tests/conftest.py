@@ -12,10 +12,12 @@ Two layers, both active for every test:
 
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import time_machine
 from keyring.backend import KeyringBackend
 from keyring.errors import PasswordDeleteError
 
@@ -155,3 +157,10 @@ def fake_keyrings(monkeypatch):
     monkeypatch.setattr("keyring.core._keyring_backend", system)
     monkeypatch.setattr("keyrings.alt.file.PlaintextKeyring", lambda: plaintext)
     return system, plaintext
+
+
+@pytest.fixture
+def january():
+    """The clock starts at 2026-01-20 UTC: rows of that month are recent, not paced."""
+    with time_machine.travel(datetime(2026, 1, 20, tzinfo=timezone.utc)):
+        yield

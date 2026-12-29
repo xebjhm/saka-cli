@@ -12,7 +12,7 @@ import sys
 import structlog
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 from tqdm import tqdm
 from datetime import datetime, timedelta, timezone
 import locale
@@ -42,12 +42,25 @@ from saka_cli.strings import get_string, set_language, get_language
 logger = structlog.get_logger()
 
 # Minimum seconds between two timeline request starts while a run contains a
-# history scan (20/min, the level the live app has run at without any 429).
+# paced room (20/min, the level the live app has run at without any 429).
 SCAN_TIMELINE_INTERVAL = 3.0
 
 # A room is read from this many seconds before its oldest cursor, for messages that
 # become visible a little after a newer one was already fetched.
 SYNC_OVERLAP_SECONDS = 300
+
+# A window that starts longer ago than this may take as many requests as a whole
+# history (the service answers 429 after about 170 in five minutes), so it is paced,
+# but only when many rows are expected in it: the old cursor of a member who has been
+# silent since is at rest, and reading from it returns almost nothing.
+PACED_WINDOW_DAYS = 30
+
+
+class RoomRead(NamedTuple):
+    """How a room's timeline is read."""
+
+    since_ts: Optional[str]  # where the window starts; None: from the beginning
+    paced: bool  # one such room at a time, requests SCAN_TIMELINE_INTERVAL apart
 
 
 def detect_system_language():
@@ -1499,36 +1512,19 @@ h1 {{ margin-bottom: 0.5em; }}
         return self.output_dir / display_name
 
     @staticmethod
-    def _held_back_cursors(manager, gid: int, listed: set) -> dict[int, str]:
-        """Cursors held back for this room's authors outside its member list.
+    def _is_held_back(manager, gid: int, mid: int, cursor: str) -> bool:
+        """Whether an author's cursor is behind what is saved, or waits for a file.
 
-        The SDK keeps an author's cursor at or before a message whose file is
-        still missing. For an author the room no longer lists, the listed
-        members' cursors do not cover that message, so hers has to widen the
-        window. A cursor counts as held back when it is older than her newest
-        saved message, or when a file from it onwards is missing and was not
-        given up. Any other cursor is left out, or the room would always be read
-        from the last day of its longest-gone author. An unreadable
-        ``messages.json`` counts as held back: reading her newest message
-        again makes the SDK rebuild the file.
+        True when the cursor is older than her newest saved message, or when a
+        file from it onwards is missing and was not given up: the SDK keeps a
+        cursor at or before a message whose file was missing when it was
+        written. An unreadable ``messages.json`` counts as held back; without
+        that file the answer is False.
 
-        A cursor also stays behind messages that could not be saved, but those
-        leave no trace on disk, so this method does not find them. For them
-        ``_sync_room_body`` syncs these authors before the listed members and
-        drops the room's scan mark when their messages were not saved.
-
-        Blocking (reads one ``messages.json`` per such author).
-
-        Args:
-            manager: The ``SyncManager`` that holds the sync state.
-            gid: Room (group) id.
-            listed: Ids of the members whose cursors are used anyway.
-
-        Returns:
-            Member id to cursor.
+        Blocking (reads the author's ``messages.json``).
         """
 
-        def is_held(file: Path, mid: int, cursor: str) -> bool:
+        def is_held(file: Path) -> bool:
             with open(file, encoding="utf-8") as f:
                 rows = json.load(f)["messages"]
             if any((r.get("timestamp") or "") > cursor for r in rows):
@@ -1549,30 +1545,65 @@ h1 {{ margin-bottom: 0.5em; }}
                 }
             return bool(missing)
 
-        held: dict[int, str] = {}
+        for folder in (manager.output_dir / "messages").glob(f"{gid} */{mid} *"):
+            try:
+                if is_held(folder / "messages.json"):
+                    return True
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                logger.warning(
+                    "room_author_file_unreadable",
+                    group_id=gid,
+                    member_id=mid,
+                    error_type=type(e).__name__,
+                )
+                return True
+        return False
+
+    @staticmethod
+    def _room_cursors(manager, gid: int) -> dict[int, str]:
+        """Member id to cursor, for every author of the room that has one."""
         prefix = f"{gid}_"
+        cursors: dict[int, str] = {}
         for key in list(manager.sync_state):
             mid = as_int_id(key[len(prefix) :]) if key.startswith(prefix) else None
-            if mid is None or mid in listed:
-                continue
-            cursor = manager.get_last_ts(gid, mid)
-            if cursor is None:
-                continue
-            for folder in (manager.output_dir / "messages").glob(f"{gid} */{mid} *"):
-                try:
-                    if is_held(folder / "messages.json", mid, cursor):
-                        held[mid] = cursor
-                except FileNotFoundError:
-                    continue
-                except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-                    logger.warning(
-                        "room_author_file_unreadable",
-                        group_id=gid,
-                        member_id=mid,
-                        error_type=type(e).__name__,
-                    )
-                    held[mid] = cursor
-        return held
+            cursor = None if mid is None else manager.get_last_ts(gid, mid)
+            if mid is not None and cursor is not None:
+                cursors[mid] = cursor
+        return cursors
+
+    def _held_back_cursors(self, manager, gid: int, listed: set) -> dict[int, str]:
+        """Cursors held back for this room's authors outside its member list.
+
+        For an author the room no longer lists, the listed members' cursors do
+        not cover a message her own cursor waits for, so hers has to widen the
+        window when it is held back (``_is_held_back``). Any other cursor is
+        left out, or the room would always be read from the last day of its
+        longest-gone author. An unreadable ``messages.json`` counts as held
+        back because reading her newest message again makes the SDK rebuild the
+        file.
+
+        A cursor also stays behind messages that could not be saved, but those
+        leave no trace on disk, so this method does not find them. For them
+        ``_sync_room_body`` drops the room's scan mark when an author's messages
+        were not saved, and syncs the unlisted authors before the listed members.
+
+        Blocking (reads one ``messages.json`` per such author).
+
+        Args:
+            manager: The ``SyncManager`` that holds the sync state.
+            gid: Room (group) id.
+            listed: Ids of the members whose cursors are used anyway.
+
+        Returns:
+            Member id to cursor.
+        """
+        return {
+            mid: cursor
+            for mid, cursor in self._room_cursors(manager, gid).items()
+            if mid not in listed and self._is_held_back(manager, gid, mid, cursor)
+        }
 
     @staticmethod
     def _window_start(cursors: list) -> Optional[str]:
@@ -1616,22 +1647,128 @@ h1 {{ margin-bottom: 0.5em; }}
             for m in messages
         )
 
-    def _reads_whole_history(
-        self, gid: int, group_tasks: list, named_only: bool
-    ) -> bool:
-        """Whether a run reads the room from its start, paced and one at a time.
+    @staticmethod
+    def _utc_time(text: str) -> Optional[datetime]:
+        """The time an ISO text gives, or None. Without a zone it is taken as UTC."""
+        try:
+            time_read = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if time_read.tzinfo is None:
+            time_read = time_read.replace(tzinfo=timezone.utc)
+        return time_read
 
-        True for a room not scanned yet. With ``named_only`` it is True when one
-        of the members in ``group_tasks`` has no cursor, scanned or not.
+    def _is_long_ago(self, timestamp: str) -> bool:
+        """Whether a time is more than ``PACED_WINDOW_DAYS`` days before now.
+
+        False for a text that is no ISO time.
+        """
+        at = self._utc_time(timestamp)
+        limit = datetime.now(timezone.utc) - timedelta(days=PACED_WINDOW_DAYS)
+        return at is not None and at < limit
+
+    def _expects_many_rows(
+        self, manager, gid: int, since_ts: str, listed: Optional[set], held: dict
+    ) -> bool:
+        """Whether a window that starts long ago is likely to hold many rows.
+
+        True when an author's cursor is more than ``PACED_WINDOW_DAYS`` days
+        newer than the start of the window (the stretch in between holds her
+        rows), or when an author's cursor is long ago and held back
+        (``_is_held_back``: the rows after it are read again). Otherwise the
+        old cursors are at rest: as far as is known, nobody wrote after them.
+
+        Blocking (reads the ``messages.json`` of an author only when her cursor
+        is long ago and ``held`` does not answer for her).
+
+        Args:
+            manager: The ``SyncManager`` that holds the sync state.
+            gid: Room (group) id.
+            since_ts: Start of the window, an ISO time.
+            listed: Ids of the authors whose files are checked; None: all.
+            held: The room's ``_held_back_cursors``, checked already.
+        """
+        cursors = self._room_cursors(manager, gid)
+        start = self._utc_time(since_ts)
+        for cursor in cursors.values():
+            at = self._utc_time(cursor)
+            if start and at and at - start > timedelta(days=PACED_WINDOW_DAYS):
+                return True
+        return any(
+            mid in held
+            or (
+                (listed is None or mid in listed)
+                and self._is_held_back(manager, gid, mid, cursor)
+            )
+            for mid, cursor in cursors.items()
+            if self._is_long_ago(cursor)
+        )
+
+    async def _plan_room_read(
+        self, gid: int, group_tasks: list, named_only: bool
+    ) -> RoomRead:
+        """Decide where a room's window starts and whether its read is paced.
+
+        A room whose history has not been scanned yet (``history_scanned``) is
+        read from the beginning. Any other room, and with ``named_only`` every
+        room, is read from ``_window_start`` of the ``get_last_ts`` of the
+        members in ``group_tasks`` and, without ``named_only``, of
+        ``_held_back_cursors``: from the oldest one, or in full when one of these
+        members has none.
+
+        A read from the beginning is paced. A window that starts long ago
+        (``_is_long_ago``) is paced only when ``_expects_many_rows``; the answer
+        is logged as ``room_window_long_ago``. Any other read is not paced.
+
+        Args:
+            gid: Room (group) id.
+            group_tasks: ``{"group", "member"}`` tasks for this room.
+            named_only: See ``_sync_room_body``.
         """
         manager = self.manager
         if manager is None:
             raise RuntimeError("SyncManager is not initialised")
-        if not named_only:
-            return not manager.history_scanned(gid)
-        return any(
-            manager.get_last_ts(gid, t["member"]["id"]) is None for t in group_tasks
+        if not named_only and not manager.history_scanned(gid):
+            return RoomRead(since_ts=None, paced=True)
+        members = {t["member"]["id"] for t in group_tasks}
+        cursors = [manager.get_last_ts(gid, t["member"]["id"]) for t in group_tasks]
+        held: dict[int, str] = {}
+        if None not in cursors and not named_only:
+            held = await asyncio.to_thread(
+                self._held_back_cursors, manager, gid, members
+            )
+            if held:
+                logger.info(
+                    "room_unlisted_cursors_held",
+                    group_id=gid,
+                    member_ids=sorted(held),
+                )
+            cursors.extend(held.values())
+        since_ts = self._window_start(cursors)
+        if since_ts is None:
+            logger.info(
+                "room_read_in_full",
+                group_id=gid,
+                members=len(group_tasks),
+                without_cursor=cursors.count(None),
+            )
+            return RoomRead(since_ts=None, paced=True)
+        if not self._is_long_ago(since_ts):
+            return RoomRead(since_ts, paced=False)
+        # With named_only no author was checked yet, and the window holds the rows
+        # of all of them.
+        paced = await asyncio.to_thread(
+            self._expects_many_rows,
+            manager,
+            gid,
+            since_ts,
+            None if named_only else members,
+            held,
         )
+        logger.info(
+            "room_window_long_ago", group_id=gid, since_ts=since_ts, paced=paced
+        )
+        return RoomRead(since_ts, paced)
 
     def _drop_scan_mark(self, gid: int, member_ids: list) -> bool:
         """Have the next run without ``-m`` read the whole room again.
@@ -1710,6 +1847,7 @@ h1 {{ margin-bottom: 0.5em; }}
         rate_limited: Optional[asyncio.Event] = None,
         partial: Optional[list] = None,
         named_only: bool = False,
+        read: Optional[RoomRead] = None,
     ) -> bool:
         """Phase 2 for one room, with the run's 429 circuit breaker.
 
@@ -1727,10 +1865,12 @@ h1 {{ margin-bottom: 0.5em; }}
                 with ``named_only``), or a scan ran without its extra authors
                 (``extra_room_members`` failed) or could not be marked as done.
             named_only: See ``_sync_room_body``.
+            read: See ``_sync_room_body``.
 
         Returns:
             True when the room was deferred (nothing fetched or synced, no
-            cursor moved, not marked scanned), False when it was synced.
+            cursor moved, not marked scanned), False when it was synced, in full
+            or in part (see ``partial``).
         """
         if rate_limited is None:
             rate_limited = asyncio.Event()
@@ -1746,6 +1886,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 rate_limited,
                 partial,
                 named_only,
+                read,
             )
         except RateLimitedError as e:
             self._trip_rate_limit(rate_limited, gid, e)
@@ -1774,16 +1915,15 @@ h1 {{ margin-bottom: 0.5em; }}
         rate_limited: asyncio.Event,
         partial: Optional[list] = None,
         named_only: bool = False,
+        read: Optional[RoomRead] = None,
     ) -> bool:
         """Phase 2 for one room: fetch its timeline once, then sync every author.
 
-        A room whose history has not been scanned yet (``history_scanned``) is
-        read from the start (``since_ts=None``, ``page_delay=0``: pacing comes
-        from ``Client.timeline_min_interval``, set by ``_sync_rooms``) under
-        ``scan_sem``, and each member is synced with ``ignore_cursor=True``.
-        Other rooms are read from ``_window_start`` of the listed members'
-        ``get_last_ts`` and of ``_held_back_cursors``: from the oldest one, or in
-        full when a listed member has none.
+        The window is the one of ``_plan_room_read``. A paced read runs under
+        ``scan_sem`` with ``page_delay=0``: the pacing comes from
+        ``Client.timeline_min_interval``, set by ``_sync_rooms``. Any other read
+        starts at once. In a room whose history has not been scanned yet
+        (``history_scanned``) each author is synced with ``ignore_cursor=True``.
 
         If ``rate_limited`` is set before the timeline fetch starts (checked
         again after acquiring ``scan_sem``), the room is deferred: it logs
@@ -1793,15 +1933,14 @@ h1 {{ margin-bottom: 0.5em; }}
         Authors missing from the room's member list (earlier lineups, official
         rooms, member 0 for posts without ``member_id``) come from
         ``extra_room_members`` and are synced before the listed members, whose
-        cursors decide where the next window starts. When such an author's rows
-        could not be saved, the room's scan mark is dropped before the first
-        listed member is synced, so the next run without ``-m`` reads the whole
-        room. If that could not be saved, no listed member is synced
+        cursors decide where the next window starts. When any author's rows could
+        not be saved (``member_messages_not_saved``), the room's scan mark is
+        dropped before the next author is synced, so the next run without ``-m``
+        reads the whole room, and the other authors go on. If that drop could not
+        be saved, the listed members not synced yet are left out
         (``room_listed_members_not_synced``) and their cursors stay.
 
-        Authors whose rows could not be saved are logged
-        (``member_messages_not_saved``) and, apart from that case, the others go
-        on. After a run without ``named_only``, ``room_archive_complete`` tells
+        After a run without ``named_only``, ``room_archive_complete`` tells
         whether every row read is in the archive: a room not scanned yet is marked
         scanned only when it is, and an already scanned room logs
         ``room_archive_incomplete`` when it is not.
@@ -1812,15 +1951,15 @@ h1 {{ margin-bottom: 0.5em; }}
             group_tasks: ``{"group", "member"}`` tasks for this room.
             media_queue: Collects media downloads for Phase 3.
             name_hints: Member id to member dict, for naming extra authors.
-            scan_sem: Limits full-history scans to one room at a time.
+            scan_sem: Limits paced reads to one room at a time.
             pbar: Progress bar; its total grows by the number of extra authors.
             rate_limited: Per-run 429 flag, see ``_sync_room``.
             partial: See ``_sync_room``.
             named_only: Sync only the members in ``group_tasks`` (``-m``): no other
-                author is added, the room is never marked scanned, and it is read
-                from these members' cursors, or in full under ``scan_sem`` when one
-                has none. New rows of other authors drop its scan mark
-                (``_note_unnamed_rows``).
+                author is added, the room is never marked scanned, and only these
+                members' cursors decide the window. New rows of other authors drop
+                its scan mark (``_note_unnamed_rows``).
+            read: The room's ``_plan_room_read``; made here when omitted.
 
         Returns:
             True when the room was deferred, False when it was synced, in full or
@@ -1840,7 +1979,6 @@ h1 {{ margin-bottom: 0.5em; }}
 
         scan = not named_only and not manager.history_scanned(gid)
         queued_at = time.monotonic()
-        since_ts = None
         waited_s = 0.0
         started = queued_at
 
@@ -1855,43 +1993,25 @@ h1 {{ margin-bottom: 0.5em; }}
 
         if rate_limited.is_set():
             return deferred()
-        if self._reads_whole_history(gid, group_tasks, named_only):
+        if read is None:
+            read = await self._plan_room_read(gid, group_tasks, named_only)
+        since_ts = read.since_ts
+        if read.paced:
             logger.info(
-                "room_scan_started" if scan else "room_read_in_full", group_id=gid
+                "room_scan_started" if scan else "room_paced_read_started",
+                group_id=gid,
+                since_ts=since_ts,
             )
             async with scan_sem:
-                if rate_limited.is_set():  # tripped while queued behind a scan
+                if rate_limited.is_set():  # tripped while queued behind a paced read
                     return deferred()
-                # Time queued behind other rooms' scans is not scan time.
+                # Time queued behind other rooms' reads is not scan time.
                 started = time.monotonic()
                 waited_s = started - queued_at
                 all_messages = await manager.client.get_messages(
-                    session, gid, since_ts=None, page_delay=0
+                    session, gid, since_ts=since_ts, page_delay=0
                 )
         else:
-            cursors = [manager.get_last_ts(gid, t["member"]["id"]) for t in group_tasks]
-            if None not in cursors and not named_only:
-                held = await asyncio.to_thread(
-                    self._held_back_cursors,
-                    manager,
-                    gid,
-                    {t["member"]["id"] for t in group_tasks},
-                )
-                if held:
-                    logger.info(
-                        "room_unlisted_cursors_held",
-                        group_id=gid,
-                        member_ids=sorted(held),
-                    )
-                cursors.extend(held.values())
-            since_ts = self._window_start(cursors)
-            if since_ts is None:
-                logger.info(
-                    "room_read_in_full",
-                    group_id=gid,
-                    members=len(group_tasks),
-                    without_cursor=cursors.count(None),
-                )
             all_messages = await manager.client.get_messages(
                 session, gid, since_ts=since_ts
             )
@@ -1979,17 +2099,22 @@ h1 {{ margin-bottom: 0.5em; }}
         for member in extra:
             if not await sync_author(member):
                 read_again = self._drop_scan_mark(gid, [member["id"]]) and read_again
-        if not read_again:
+        # A listed member's unsaved rows need the same: her own cursor stays, but it
+        # counts for nothing once she leaves the member list.
+        left = list(api_members)
+        while left and read_again:
+            member = left.pop(0)
+            if not await sync_author(member):
+                read_again = self._drop_scan_mark(gid, [member["id"]])
+        if left:
             logger.warning(
                 "room_listed_members_not_synced",
                 group_id=gid,
-                members=len(api_members),
+                members=len(left),
                 reason="scan_mark_not_dropped",
             )
-            pbar.update(len(api_members))
+            pbar.update(len(left))
             return False
-        for member in api_members:
-            await sync_author(member)
 
         if not scan:
             if not named_only and not await manager.room_archive_complete(
@@ -2040,10 +2165,12 @@ h1 {{ margin-bottom: 0.5em; }}
         (``room_sync_failed``: group id and error type only) and skipped; the
         other rooms' results are kept for Phase 3.
 
-        While any room has its whole history read (``_reads_whole_history``), the
-        client paces timeline requests (``timeline_min_interval =
-        SCAN_TIMELINE_INTERVAL``, logged as ``sync_timeline_pacing``) and resets
-        it to 0.0 however the run ends. A ``RateLimitedError`` (HTTP 429) in any
+        How each room is read (``_plan_room_read``) is decided before the first
+        request. When any read is paced, those rooms are read one at a time, the
+        person is told that it takes a while (``run_paced_read``), and the client
+        spaces the timeline requests of all rooms (``timeline_min_interval =
+        SCAN_TIMELINE_INTERVAL``, logged as ``sync_timeline_pacing``) until it is
+        reset to 0.0, however the run ends. A ``RateLimitedError`` (HTTP 429) in any
         room trips a per-run circuit breaker: rooms that have not started their
         timeline fetch are deferred (``room_sync_deferred``), keep their cursors
         and scan state, and are retried by the next run.
@@ -2075,10 +2202,28 @@ h1 {{ margin-bottom: 0.5em; }}
         partial_gids: list[int] = []
 
         sem = asyncio.Semaphore(5)
-        # Full-history scans are slow and rate-limited: one room at a time.
+        # Paced reads are slow and rate-limited: one room at a time.
         scan_sem = asyncio.Semaphore(1)
         # Names for authors that are not in their room's current lineup.
         name_hints = {t["member"]["id"]: t["member"] for t in tasks}
+
+        plans = await asyncio.gather(
+            *[
+                self._plan_room_read(gid, gt, named_only)
+                for gid, gt in tasks_by_group.items()
+            ],
+            return_exceptions=True,
+        )
+        # A room whose plan failed is planned again in its own turn, where an error
+        # fails that room only.
+        reads = {
+            gid: plan
+            for gid, plan in zip(tasks_by_group, plans)
+            if isinstance(plan, RoomRead)
+        }
+        paced_rooms = sum(1 for read in reads.values() if read.paced)
+        if paced_rooms:
+            logger.info(get_string("run_paced_read"))
 
         pbar = tqdm(
             total=len(tasks),
@@ -2099,21 +2244,16 @@ h1 {{ margin-bottom: 0.5em; }}
                     rate_limited,
                     partial_gids,
                     named_only,
+                    reads.get(gid),
                 ):
                     deferred_gids.append(gid)
 
-        scan_rooms = sum(
-            1
-            for gid, gt in tasks_by_group.items()
-            if self._reads_whole_history(gid, gt, named_only)
-        )
-        paced = scan_rooms > 0
         try:
-            if paced:
+            if paced_rooms:
                 manager.client.timeline_min_interval = SCAN_TIMELINE_INTERVAL
                 logger.info(
                     "sync_timeline_pacing",
-                    scan_rooms=scan_rooms,
+                    paced_rooms=paced_rooms,
                     interval=SCAN_TIMELINE_INTERVAL,
                 )
             results = await asyncio.gather(
@@ -2122,7 +2262,7 @@ h1 {{ margin-bottom: 0.5em; }}
             )
         finally:
             pbar.close()
-            if paced:
+            if paced_rooms:
                 manager.client.timeline_min_interval = 0.0
         if deferred_gids:
             logger.warning(

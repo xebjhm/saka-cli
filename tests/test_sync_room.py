@@ -9,7 +9,7 @@ from pysaka import ApiError, Group, RateLimitedError, SessionExpiredError
 
 from saka_cli.cli import SakaCLI
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("january")]
 
 GID = 43
 CURSOR = "2026-01-02T00:00:00Z"
@@ -418,7 +418,7 @@ async def test_pacing_set_for_scan_run_and_reset_afterwards():
     assert seen == [3.0, 3.0, 3.0]  # set before any room fetched
     assert manager.client.timeline_min_interval == 0.0
     pacing = events_by_name(logs)["sync_timeline_pacing"]
-    assert pacing["scan_rooms"] == 1
+    assert pacing["paced_rooms"] == 1
     assert pacing["interval"] == 3.0
     scan_call = next(kw for gid, kw in calls if gid == 1)
     assert scan_call == {"since_ts": None, "page_delay": 0}

@@ -24,7 +24,7 @@ from test_service_folder import (
     write_json,
 )
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("january")]
 
 GRADUATE = 22  # writes in the room, but is not in its member list
 
@@ -328,7 +328,7 @@ async def test_member_without_messages_is_not_reported_as_unsaved(tmp_path):
 
     assert result is True
     assert "member_messages_not_saved" not in events
-    assert window == {"since_ts": None}  # no cursor yet: read in full
+    assert window == {"since_ts": None, "page_delay": 0}  # no cursor: in full
 
 
 async def test_unreadable_state_file_is_said_and_the_run_is_not_complete(tmp_path):
