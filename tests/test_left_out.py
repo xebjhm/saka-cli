@@ -174,7 +174,7 @@ async def test_files_given_up_earlier_are_information_and_the_run_is_done(tmp_pa
 
     result, logs = await run_messages(tmp_path, client, make_manager(client, gone=4))
 
-    listed_in = (tmp_path / "out").absolute() / "sync_state.json"
+    listed_in = (tmp_path / "out" / "日向坂46").absolute() / "sync_state.json"
     assert result is True
     assert done() in events(logs)
     assert get_string("run_done_partial") not in events(logs)

@@ -1005,6 +1005,18 @@ h1 {{ margin-bottom: 0.5em; }}
 
         return base_dir
 
+    def _service_dir(self) -> Path:
+        """Folder of this service's messages, media and sync state.
+
+        ``<output>/<service display name>``, next to the service's ``blogs``.
+        Room, member and message ids are unique only within one service, so two
+        services never share a folder.
+        """
+        from pysaka.client import GROUP_CONFIG
+
+        display_name = GROUP_CONFIG[self.group].get("display_name", self.group.value)
+        return self.output_dir / display_name
+
     async def _sync_room(
         self,
         session,
@@ -1496,7 +1508,8 @@ h1 {{ margin-bottom: 0.5em; }}
                     logger.debug("Tokens refreshed and saved to secure storage.")
 
                 # Initialize SyncManager
-                self.manager = SyncManager(self.client, self.output_dir)
+                service_dir = self._service_dir()
+                self.manager = SyncManager(self.client, service_dir)
 
                 # 2. Discovery
                 target_groups = []
@@ -1565,7 +1578,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 )
 
                 # Setup Output
-                self.output_dir.mkdir(parents=True, exist_ok=True)
+                service_dir.mkdir(parents=True, exist_ok=True)
 
                 # Phase 2: Metadata (Group-Level Timeline Fetch)
                 # Fetch timeline once per group, distribute to all members
@@ -1615,7 +1628,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 if gone:
                     logger.info(
                         get_string("run_files_given_up").format(
-                            len(gone), self.output_dir.absolute() / "sync_state.json"
+                            len(gone), service_dir.absolute() / "sync_state.json"
                         )
                     )
                 logger.info(get_string("run_output").format(self.output_dir.absolute()))
