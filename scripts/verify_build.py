@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Smoke tests for built PyHakoCLI executable.
+Smoke tests for built saka-cli executable.
 
 Run after build_local.py to verify the built exe works.
 
@@ -9,24 +9,20 @@ Usage:
 
 Tests:
     1. --help returns 0
-    2. --version returns 0
-    3. Output contains expected strings
+    2. Its output contains expected strings
 """
+
 import subprocess
 import platform
 import sys
 from pathlib import Path
 
+import build_local  # in this script's folder
+
 
 def get_exe_path() -> Path:
     """Get path to built executable."""
-    project_root = Path(__file__).parent.parent
-    dist_dir = project_root / "dist"
-    
-    if platform.system() == "Windows":
-        return dist_dir / "pyhako-cli-windows.exe"
-    else:
-        return dist_dir / "pyhako-cli-linux"
+    return build_local.get_exe_path(Path(__file__).parent.parent)
 
 
 def run_command(args: list[str], timeout: int = 30) -> tuple[int, str, str]:
@@ -35,9 +31,9 @@ def run_command(args: list[str], timeout: int = 30) -> tuple[int, str, str]:
         args,
         capture_output=True,
         text=True,
-        encoding='utf-8',
-        errors='replace',
-        timeout=timeout
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
     )
     return result.returncode, result.stdout, result.stderr
 
@@ -46,56 +42,34 @@ def test_help():
     """Test --help flag."""
     print("📋 Testing --help...")
     exe = get_exe_path()
-    
+
     code, stdout, stderr = run_command([str(exe), "--help"])
-    
+
     if code != 0:
         print(f"   ❌ Exit code: {code}")
         print(f"   stderr: {stderr}")
         return False
-    
+
     # Check expected strings
-    # "scraper" might be localized, so we remove it or check loosely
-    expected = ["usage", "pyhako", "options"]
+    expected = ["usage", "saka-cli", "options"]
     for exp in expected:
         if exp.lower() not in stdout.lower():
             print(f"   ❌ Missing expected string: {exp}")
             print(f"   📄 Actual output:\n{stdout}")
             return False
-    
+
     print("   ✅ --help works")
-    return True
-
-
-def test_version():
-    """Test --version flag."""
-    print("📋 Testing --version...")
-    exe = get_exe_path()
-    
-    # Try -V or --version
-    code, stdout, stderr = run_command([str(exe), "-V"])
-    
-    # Some CLI might not have -V, that's okay
-    if code != 0:
-        print("   ⚠️ -V not available, skipping version check")
-        return True
-    
-    if "0.1.0" in stdout:
-        print("   ✅ Version info available")
-    else:
-        print(f"   ⚠️ Unexpected version output: {stdout.strip()}")
-    
     return True
 
 
 def main():
     args = sys.argv[1:]
     skip_build = "--skip-build" in args
-    
+
     if not skip_build:
         print("🚀 Starting Unified Build & Test Workflow")
         project_root = Path(__file__).parent.parent
-        
+
         if platform.system() == "Windows":
             print("📦 Triggering Windows build (build_windows.bat)...")
             script = project_root / "scripts" / "build_windows.bat"
@@ -111,7 +85,7 @@ def main():
             # If build_windows.bat calls us, then WE are the parent.
             print("✅ Windows build & test cycle complete.")
             sys.exit(0)
-            
+
         else:
             print("📦 Triggering Linux build (build_local.py --clean)...")
             script = project_root / "scripts" / "build_local.py"
@@ -120,33 +94,32 @@ def main():
             if ret != 0:
                 print("❌ Linux build failed!")
                 sys.exit(ret)
-                
+
     # If we are here, either build matches (Linux) or skipped (Windows callback)
     exe = get_exe_path()
-    
+
     print(f"🔧 Testing built executable: {exe}")
     print()
-    
+
     if not exe.exists():
         print(f"❌ Executable not found: {exe}")
         print("   Run 'uv run python scripts/build_local.py' first")
         sys.exit(1)
-    
+
     results = []
     results.append(("--help", test_help()))
-    results.append(("--version", test_version()))
-    
+
     print()
     print("=" * 40)
     print("Summary:")
-    
+
     all_passed = True
     for name, passed in results:
         status = "✅" if passed else "❌"
         print(f"  {status} {name}")
         if not passed:
             all_passed = False
-    
+
     if all_passed:
         print()
         print("🎉 All smoke tests passed!")

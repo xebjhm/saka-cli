@@ -1,11 +1,11 @@
 # serializer version: 1
 # name: test_cli_help_snapshot
   '''
-  usage: pytest [-h] [-s {nogizaka46,sakurazaka46,hinatazaka46}] [-o OUTPUT]
-                [-i] [--include-offline] [-g GROUP] [-m [MEMBERS ...]]
-                [--cleanup] [--lang {en,ja,zh-TW,zh-CN,yue}] [-v] [--blog]
+  usage: saka-cli [-h] [-s {nogizaka46,sakurazaka46,hinatazaka46}] [-o OUTPUT]
+                  [-i] [--include-offline] [-g GROUP] [-m [MEMBERS ...]]
+                  [--cleanup] [--lang {en,ja,zh-TW,zh-CN,yue}] [-v] [--blog]
   
-  PyHako CLI - Sakamichi Series Media Scraper
+  saka-cli - back up Sakamichi Series messages and official blogs
   
   options:
     -h, --help            show this help message and exit
@@ -16,10 +16,14 @@
     -i, --interactive     Run in interactive wizard mode
     --include-offline     Include unsubscribed/past members
     -g GROUP, --group GROUP
-                          Filter by Group ID
+                          Group IDs to back up: numbers, separated by commas or
+                          spaces. Not used with --blog
     -m [MEMBERS ...], --members [MEMBERS ...]
-                          Filter by Member IDs
-    --cleanup             Remove auth data and config files
+                          Member IDs to back up: numbers, separated by commas or
+                          spaces. With --blog, the IDs from the official blog
+                          site
+    --cleanup             Remove the stored sign-ins (SakaDesk is signed out
+                          too), the browser session and the settings
     --lang {en,ja,zh-TW,zh-CN,yue}
                           Language (en, ja, zh-TW, zh-CN, yue)
     -v, --verbose         Enable verbose logging
@@ -42,6 +46,6 @@
       Enter choice (default: 1): 
     ''',
     'setup_login_success': 'Config saved!',
-    'welcome': 'welcome',
+    'tos_title': '=== Terms of Service ===',
   })
 # ---
