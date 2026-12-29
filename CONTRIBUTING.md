@@ -1,6 +1,6 @@
-# Contributing to pysaka CLI
+# Contributing to saka-cli
 
-Thank you for your interest in contributing to pysaka CLI! This document outlines our development workflow, branching strategy, and contribution guidelines.
+Thank you for your interest in contributing to saka-cli! This document outlines our development workflow, branching strategy, and contribution guidelines.
 
 ## Table of Contents
 
@@ -186,7 +186,7 @@ uv run python scripts/verify_build.py --skip-build
 ```bash
 uv run pytest -v
 uv run ruff check .
-uv run mypy .
+uv run mypy src/
 ```
 
 ---

@@ -39,8 +39,9 @@ are coming from 0.1.1 (`pyhako-cli`), read the first five entries below, or
   "Finished, but some things were left out:" and a list of rooms, files, blogs
   and posts. Files that earlier runs gave up on are shown for information and
   do not change the exit code.
-- **`-m` backs up only the members you name.** A later run without `-m` reads
-  those rooms in full once, to save what their other authors wrote.
+- **`-m` backs up only the members you name.** When somebody else wrote in
+  such a room in the meantime, a later run without `-m` reads that room in
+  full once, to save it.
 - **A repeated `-g` or `-m` adds to the list** instead of replacing the one
   before it. IDs can be separated by commas, spaces or both.
 - **A blog member ID is used exactly as typed.** An ID that starts with 0 now
@@ -54,17 +55,16 @@ are coming from 0.1.1 (`pyhako-cli`), read the first five entries below, or
   the wizard's defaults.** Before, pressing Enter chose Nogizaka46 whatever
   `-s` said. `-g` and `-m` are not used when the wizard runs, because it
   asks which members to back up.
-- Needs `pysaka` 0.5.x.
 
 ### Added
 - **Everyone who wrote in a room is saved,** not only the members the room
   lists today: members who have left it, and the room's own announcements.
   The first run reads each room's whole history once for this.
 - **A read that goes far back is paced for the service's rate limit.** That
-  is the first run of a service, and usually the one after it, which reads
-  the same stretch once more to check that the files arrived. If the service
-  still answers "too many requests", the run starts no further rooms, keeps
-  what it has, and the next run goes on from there.
+  is the first run of a service, usually the one after it, and later any
+  room in which a member has not written for a long time. If the service
+  still asks for a pause, the run says so, starts no further rooms and
+  keeps what it has; the next run goes on from there.
 
 ### Fixed
 - **A picture, video or voice file that could not be downloaded is asked for
@@ -83,12 +83,15 @@ are coming from 0.1.1 (`pyhako-cli`), read the first five entries below, or
 - **A room whose member list could not be read is named in the closing
   lines,** instead of being passed over without a word.
 - **Messages of someone who has left a room are no longer lost when their
-  save fails or the run is stopped half-way.** The next run reads that room
-  in full again. The same holds for a member passed over by `-m` who leaves
-  the room before the next full run.
+  save fails or the run is stopped half-way.** The next run goes back far
+  enough to save them. The same holds for a member passed over by `-m` who
+  leaves the room before the next full run.
+- **A message that appears later than a newer one of the same member is
+  saved.** Before, later runs passed over it for good.
 - **An ID that matches nothing is said on screen.** A value of `-g` or `-m`
   that is not a number gives a short usage message instead of an error trace,
-  and an ID that is not in your account is named in the closing lines.
+  and an ID that matches no room, member or blog is named in the closing
+  lines.
 - **A sign-in the service no longer accepts opens the sign-in window again,**
   also in a run without questions. When the service or the network cannot be
   reached, the window stays closed and the run ends with one line.
@@ -115,11 +118,6 @@ are coming from 0.1.1 (`pyhako-cli`), read the first five entries below, or
 - **A blog post without a date no longer stops the blog backup.** It is saved
   in a folder named `undated_<id>`, and its page has no date line. A post that
   cannot be saved is counted as left out, and the other posts are still saved.
-- **The local build scripts find the file they built.** They looked for a name
-  the build no longer produces and always ended with an error.
-- **Running the test suite no longer touches your real settings.** The tests
-  run in a temporary home with an in-memory keyring, and a test that reaches
-  for the real data folders fails.
 
 ## [0.1.1] - 2026-01-11
 

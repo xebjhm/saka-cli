@@ -33,7 +33,7 @@ The following are excerpts from the official Terms of Service. Please refer to t
 - **Three services**: Nogizaka46, Sakurazaka46 and Hinatazaka46.
 - **Message backup**: messages, pictures, videos and voice clips of the members you subscribe to.
 - **Blog backup**: the official member blogs (HTML and pictures) of all three groups.
-- **Picks up where it stopped**: a later run reads only what is new, and asks again for a file that could not be
+- **Picks up where it stopped**: a later run does not start over, and asks again for a file that could not be
   saved before.
 - **Tells you what is missing**: the closing lines list what a run left out, and the exit code says the same.
 - **Sign-in kept in the system keyring**, shared with SakaDesk on the same computer.
@@ -86,8 +86,8 @@ After the last question the backup starts.
 > `.\saka-cli-0.2.0-windows.exe`.
 
 ## Advanced Usage (without questions)
-For scripts and scheduled jobs. A run asks no questions when `-s` is given and `--interactive` is not. Without `-s`
-the wizard starts.
+For scripts and scheduled jobs. With `-s` and without `--interactive` the wizard does not start, and after the
+first run in a terminal such a run normally asks nothing. Without `-s` the wizard starts.
 
 ### 1. First run in a terminal
 Run the tool once in a terminal for each service, to accept the terms and sign in. A scheduled job cannot do
@@ -128,16 +128,22 @@ are not used when the wizard runs: it asks which members to back up.
 - With `-m`, only the named members are saved. When somebody else wrote in such a room in the meantime, the next
   run without `-m` reads that room in full once, to save what the others wrote.
 - An ID that matches nothing is named in the closing lines, and the exit code is `1`.
+- Where the numbers come from: the wizard shows each room's number in brackets, and that is the number for
+  `-g`. In the output folder a room's folder starts with the same number, and each member's folder inside it
+  starts with the number for `-m`.
 
 **How long a run takes.** The first run of a service reads every room from the beginning, one room at a time and
 with a pause between requests, to stay within the service's rate limit. The run after it usually reads the same
-stretch once more, to check that the files of the first run arrived, and is paced the same way. After that a run
-reads only what is new. The tool says so when a paced read starts. If the service still answers "too many
-requests", the run keeps what it has, starts no further rooms and ends with exit code `1`; the next run goes on
-from there.
+stretch once more, to check that the files of the first run arrived, and is paced the same way. After that most
+runs are short. A room in which one member has not written for a long time, or has never written, is read from
+further back on every run, so it stays slower. The tool says so when a paced read starts. If the service still
+answers "too many requests", the run keeps what it has, starts no further rooms, says that the service asked
+for a pause and ends with exit code `1`; the next run goes on from there.
 
 If a stored sign-in is no longer accepted, the sign-in window opens again, also in a run without questions. When the
-service or the network cannot be reached, the window stays closed and the run ends with one line.
+service has ended the sign-in itself, for example after a sign-in on another device, the tool first waits for
+Enter; a scheduled job, where nobody can press it, ends there with exit code `1`. When the service or the network
+cannot be reached, the window stays closed and the run ends with one line.
 
 ### 3. Official blog backup
 Backs up member blogs (HTML and pictures) from the official websites. No sign-in is needed; the terms are still
@@ -176,15 +182,19 @@ is `1`.
 ### Exit code
 | Code | Meaning |
 |---|---|
-| `0` | The backup is complete. Also: the account has no rooms to back up, or the run was stopped with Ctrl+C. |
+| `0` | The backup is complete. Also: the account has no rooms to back up, the run was stopped with Ctrl+C, or a cleanup was not confirmed. |
 | `1` | Something was refused, failed or left out in this run, or the run could not start. The closing lines say what. |
 | `2` | The command line was not understood, for example a value of `-g` or `-m` that is not a number. |
 
-`1` covers, among others: a room or a file that could not be read or saved; a room whose member list could not
-be read; an ID given with `-g` or `-m` that matches nothing, or a room given with `-g` that is closed; no keyring; a sign-in that did not finish; terms not
-accepted; a question that cannot be asked because nobody can answer it (a scheduled job); settings that cannot be
-read or saved; a blog picture that could not be saved and is not there from an earlier run; a cleanup that left
-something behind.
+`1` covers, among others:
+- a room or a file that could not be read or saved, or a room whose member list could not be read;
+- an ID given with `-g` or `-m` that matches nothing, or a room given with `-g` that is closed;
+- a pause the service asked for ("too many requests");
+- no keyring, a sign-in that did not finish, or terms that were not accepted;
+- a question that cannot be asked because nobody can answer it (a scheduled job);
+- settings that cannot be read or saved;
+- a blog picture that could not be saved and is not there from an earlier run;
+- a cleanup that left something behind.
 
 Limits: a damaged record of earlier backups is reported and replaced by a new one, without changing the exit
 code. A message in a form the tool cannot store is reported by the run that meets it; when its author is no
@@ -196,12 +206,14 @@ longer in the room's member list, later runs do not report it again.
 ```
 <output>/
   <service name>/                 for example 日向坂46
-    messages/<room>/<member>/     messages.json and the media of each member
-    blogs/<member>/<date>_<id>/   one folder per blog post
-    sync_state.json               the record of what was already backed up
+    messages/<number> <room>/<number> <member>/   messages.json and the media of each member
+    blogs/<member>/<date>_<id>/                   one folder per blog post
+    sync_state.json                               the record of what was already backed up
 ```
 Each service has its own folder and its own record. SakaDesk keeps its data in the same layout: do not point `-o`
 at SakaDesk's data folder while SakaDesk is running, because both programs would write the same files.
+
+A picture, video or voice file you delete from the output folder can be downloaded again by a later run.
 
 ### Settings and sign-in
 The settings are in your user data folder, not next to the program:
