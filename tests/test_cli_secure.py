@@ -30,8 +30,8 @@ async def test_hako_cli_setup_secure():
             "access_token": "at",
             "refresh_token": "rt",
             "cookies": {"c": 1},
-            "x-talk-app-id": "app",
-            "user-agent": "ua",
+            "app_id": "app",
+            "user_agent": "ua",
         }
 
         await cli.setup_wizard()
@@ -46,7 +46,9 @@ async def test_hako_cli_setup_secure():
         args, _ = mock_save_config.call_args
         saved_config = args[0]
         assert "access_token" not in saved_config
-        assert "x-talk-app-id" in saved_config
+        assert "auth_dir" in saved_config
+        assert "x-talk-app-id" not in saved_config
+        assert "user-agent" not in saved_config
 
 
 @pytest.mark.asyncio

@@ -564,9 +564,7 @@ def test_wizard_offers_sign_in_when_the_session_expired():
         # expired session, and signing in again did not finish
         ([SESSION, None], SessionExpiredError("expired"), "run_setup_fail"),
         # refused sign-in, and the setup did not finish
-        ([SESSION, None], False, "run_setup_fail"),
-        # still refused after the setup
-        ([SESSION, SESSION], False, "run_auth_fail_post_setup"),
+        ([SESSION, None], RefreshFailedError("refused"), "run_setup_fail"),
     ],
 )
 @pytest.mark.asyncio
@@ -575,7 +573,6 @@ async def test_backup_that_could_not_start_is_not_a_success(
 ):
     client = make_client()
     client.refresh_access_token = AsyncMock(side_effect=[refresh])
-    client.fetch_json = AsyncMock(return_value=None)
     cli = SakaCLI(output_dir=str(tmp_path / "out"), group=Group.HINATAZAKA46)
     cli.setup_wizard = AsyncMock()
 

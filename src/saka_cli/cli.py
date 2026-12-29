@@ -484,7 +484,14 @@ class SakaCLI:
         if is_linux:
             logger.info(get_string("cleanup_linux_chrome_cmd"))
 
-    async def setup_wizard(self):
+    async def setup_wizard(self) -> bool:
+        """Open the browser for a sign-in and store the result.
+
+        Returns:
+            True when a new sign-in was stored. False, after saying why, when
+            Chrome is missing, the sign-in did not finish or the credential store
+            refused it. Any other browser error is raised.
+        """
         import platform
 
         is_linux = platform.system() == "Linux"
@@ -536,12 +543,12 @@ class SakaCLI:
                             get_string("setup_chrome_fail").format(install_error)
                         )
                         logger.error(get_string("setup_manual_linux"))
-                        return
+                        return False
                 else:
                     # Windows: Prompt user to install manually
                     logger.warning(get_string("setup_chrome_not_found"))
                     logger.error(get_string("setup_manual_other"))
-                    return
+                    return False
             else:
                 raise e
 
@@ -560,19 +567,19 @@ class SakaCLI:
             except Exception as e:
                 logger.error(get_string("error_secure_storage").format(e))
                 logger.error(get_string("error_keyring_required"))
-                return
+                return False
 
             # SAVE NON-SENSITIVE CONFIG (per-group settings)
             config = self.load_config()
             config["auth_dir"] = str(auth_dir)
-            config["x-talk-app-id"] = creds.get("x-talk-app-id")
-            config["user-agent"] = creds.get("user-agent")
             config["updated_at"] = datetime.now(timezone.utc).isoformat()
             self.save_config(config)
 
             logger.info(get_string("setup_login_success"))
-        else:
-            logger.error(get_string("setup_login_fail"))
+            return True
+
+        logger.error(get_string("setup_login_fail"))
+        return False
 
     async def process_member(self, session, task, media_queue, pbar):
         # Wrapper to call manager.sync_member
@@ -616,22 +623,16 @@ class SakaCLI:
             return []
 
         try:
-            token_data = TokenManager().load_session(self.group.value)
+            tokens = TokenManager()
+            token_data = tokens.load_session(self.group.value)
             if not token_data:
                 return []
 
-            self.client = Client(
-                self.group,
-                access_token=token_data.get("access_token"),
-                refresh_token=token_data.get("refresh_token"),
-                cookies=token_data.get("cookies"),
-            )
+            client = self._make_client(config, token_data, tokens)
+            self.client = client
 
             async with aiohttp.ClientSession() as session:
-                if self.client is None:
-                    logger.error("Client not initialized. Please run setup first.")
-                    return []
-                groups = await self.client.get_groups(
+                groups = await client.get_groups(
                     session, include_inactive=include_offline
                 )
                 # Extract member info: id, name, and subscription state
@@ -1367,6 +1368,95 @@ h1 {{ margin-bottom: 0.5em; }}
             )
         return sorted({*failed_gids, *deferred_gids, *partial_gids})
 
+    def _make_client(self, config: dict, token_data: dict, tokens) -> Client:
+        """Build the client for a stored sign-in.
+
+        The app id and the user agent are always the SDK's own, not those the
+        browser showed at sign-in.
+
+        Args:
+            config: The per-service settings (``load_config``); only ``auth_dir``
+                is read.
+            token_data: The stored session, as ``load_session`` returns it.
+            tokens: The ``TokenManager`` holding that session. The client writes
+                every renewed token to it, with the current cookies, at once.
+        """
+        client = Client(
+            group=self.group,
+            access_token=token_data.get("access_token"),
+            refresh_token=token_data.get("refresh_token"),
+            cookies=token_data.get("cookies"),
+            auth_dir=config.get("auth_dir"),
+        )
+        # Not use_token_storage=True: that opens the store again and, when this
+        # fails, goes on without saving.
+        client.token_manager = tokens
+        return client
+
+    async def _sign_in(self, tokens) -> Optional[dict]:
+        """Run the sign-in step and return the session it stored.
+
+        Returns None, after saying so, when the sign-in did not finish. A session
+        stored earlier is never returned in its place.
+        """
+        if await self.setup_wizard():
+            token_data = tokens.load_session(self.group.value)
+            if token_data and token_data.get("access_token"):
+                return token_data
+        logger.error(get_string("run_setup_fail"), service=self.group.value)
+        return None
+
+    async def _connect(self, session, tokens, config: dict, token_data: dict) -> bool:
+        """Set ``self.client`` to a client whose sign-in the service accepts.
+
+        Renews the stored sign-in. When the service refuses it, opens the sign-in
+        step and checks the new one. When the service cannot be asked, the sign-in
+        step stays closed.
+
+        Returns:
+            False, after saying why, when the backup cannot go on.
+        """
+        service = self.group.value
+        self.client = self._make_client(config, token_data, tokens)
+        try:
+            try:
+                await self.client.refresh_access_token(session)
+                return True
+            except AuthError as e:
+                logger.info(
+                    "stored_sign_in_refused",
+                    service=service,
+                    error_type=type(e).__name__,
+                )
+                if isinstance(e, SessionExpiredError):
+                    self.show_session_expired()
+                else:
+                    logger.warning(get_string("run_auth_expired"))
+
+            new_token_data = await self._sign_in(tokens)
+            if new_token_data is None:
+                return False
+            self.client = self._make_client(self.load_config(), new_token_data, tokens)
+            try:
+                await self.client.get_groups(session)
+            except AuthError as e:
+                logger.error(
+                    get_string("run_auth_fail_post_setup"),
+                    service=service,
+                    error_type=type(e).__name__,
+                )
+                return False
+            logger.info(get_string("run_auth_verified"))
+            return True
+        except ApiError as e:
+            logger.error(
+                get_string("run_service_unavailable"),
+                service=service,
+                error_type=type(e).__name__,
+                status=e.status_code,
+            )
+            return False
+
     async def run(
         self,
         group_ids=None,
@@ -1401,13 +1491,10 @@ h1 {{ margin-bottom: 0.5em; }}
 
         if not token_data or not token_data.get("access_token"):
             logger.info(get_string("run_no_config"))
-            await self.setup_wizard()
-            # Reload
-            config = self.load_config()
-            token_data = tm.load_session(self.group.value)
-            if not token_data or not token_data.get("access_token"):
-                logger.error(get_string("run_setup_fail"))
+            token_data = await self._sign_in(tm)
+            if token_data is None:
                 return False
+            config = self.load_config()
 
         logger.info(get_string("run_init"))
         try:
@@ -1416,84 +1503,8 @@ h1 {{ margin-bottom: 0.5em; }}
             # Increased limit for parallel fetching
             connector = aiohttp.TCPConnector(limit=30)
             async with aiohttp.ClientSession(connector=connector) as session:
-                self.client = Client(
-                    group=self.group,
-                    access_token=token_data.get("access_token"),
-                    refresh_token=token_data.get("refresh_token"),
-                    cookies=token_data.get("cookies"),
-                    app_id=config.get("x-talk-app-id"),
-                    user_agent=config.get("user-agent"),
-                    auth_dir=config.get("auth_dir"),
-                )
-
-                # Check auth (may raise SessionExpiredError)
-                try:
-                    auth_ok = await self.client.refresh_access_token(session)
-                except SessionExpiredError:
-                    # Session invalidated - show clean message and prompt re-login
-                    self.show_session_expired()
-                    await self.setup_wizard()
-                    # Reload config and re-init client
-                    config = self.load_config()
-                    token_data = tm.load_session(self.group.value)
-
-                    if not token_data or not token_data.get("access_token"):
-                        logger.error(get_string("run_setup_fail"))
-                        return False
-
-                    self.client = Client(
-                        group=self.group,
-                        access_token=token_data.get("access_token"),
-                        refresh_token=token_data.get("refresh_token"),
-                        cookies=token_data.get("cookies"),
-                        app_id=config.get("x-talk-app-id"),
-                        user_agent=config.get("user-agent"),
-                        auth_dir=config.get("auth_dir"),
-                    )
-                    auth_ok = True  # Fresh login, should be valid
-
-                if not auth_ok:
-                    if not await self.client.fetch_json(
-                        session, "/groups", {"organization_id": 1}
-                    ):
-                        logger.warning(get_string("run_auth_expired"))
-                        await self.setup_wizard()
-                        # Reload config and re-init client
-                        config = self.load_config()
-                        token_data = tm.load_session(self.group.value)
-
-                        if not token_data or not token_data.get("access_token"):
-                            logger.error(get_string("run_setup_fail"))
-                            return False
-
-                        self.client = Client(
-                            group=self.group,
-                            access_token=token_data.get("access_token"),
-                            refresh_token=token_data.get("refresh_token"),
-                            cookies=token_data.get("cookies"),
-                            app_id=config.get("x-talk-app-id"),
-                            user_agent=config.get("user-agent"),
-                            auth_dir=config.get("auth_dir"),
-                        )
-
-                        # Just verify connectivity, don't force refresh immediately
-                        if not await self.client.fetch_json(
-                            session, "/groups", {"organization_id": 1}
-                        ):
-                            logger.error(get_string("run_auth_fail_post_setup"))
-                            return False
-                        else:
-                            logger.info(get_string("run_auth_verified"))
-
-                # Check if token changed during refresh and save it
-                if self.client.access_token != token_data.get("access_token"):
-                    tm.save_session(
-                        self.group.value,
-                        self.client.access_token,
-                        self.client.refresh_token,
-                        self.client.cookies,
-                    )
-                    logger.debug("Tokens refreshed and saved to secure storage.")
+                if not await self._connect(session, tm, config, token_data):
+                    return False
 
                 # Initialize SyncManager
                 self.manager = SyncManager(self.client, self.output_dir)
