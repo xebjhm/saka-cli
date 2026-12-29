@@ -1,8 +1,10 @@
 """What ``-g`` and ``-m`` accept, and how a value that cannot be used ends."""
 
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pysaka.blog import BlogEntry
 
 from saka_cli.cli import main, parse_int_list
 from saka_cli.strings import set_language
@@ -41,6 +43,43 @@ def test_repeated_options_add_up():
     assert passed["member_ids"] == [3, 4, 5]
 
 
+def test_blog_ids_are_passed_as_typed():
+    passed = _run_ids("-m", "01 002", "01", blog=True)
+
+    assert passed["member_ids"] == ["01", "002"]
+
+
+def test_a_blog_id_with_a_leading_zero_backs_up_that_member(tmp_path):
+    """``/s/s46/artist/01`` is the form in the SDK's Sakurazaka46 samples."""
+    asked = []
+
+    class Scraper:
+        async def get_members(self):
+            return {"01": "山下瞳月"}
+
+        async def get_blogs(self, member_id, skipped=None):
+            asked.append(member_id)
+            yield BlogEntry(
+                id="100",
+                title="ブログ 🌸",
+                content="<p>本文</p>",
+                published_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+                url="https://sakurazaka46.com/s/s46/diary/detail/100",
+            )
+
+    argv = ["saka-cli", "--lang", "en", "-s", "sakurazaka46", "--blog"]
+    argv += ["-m", "01", "-o", str(tmp_path)]
+    with (
+        patch("sys.argv", argv),
+        patch("saka_cli.cli.SakaCLI.check_tos", return_value=True),
+        patch("pysaka.blog.get_scraper", return_value=Scraper()),
+    ):
+        assert main() is None
+
+    assert asked == ["01"]
+    assert [p.name for p in tmp_path.glob("*/blogs/*")] == ["山下瞳月"]
+
+
 @pytest.mark.parametrize(
     ("option", "name", "value", "blog"),
     [
@@ -48,6 +87,7 @@ def test_repeated_options_add_up():
         ("-m", "-m/--members", "abc", False),
         ("-m", "-m/--members", "1,abc", False),
         ("-m", "-m/--members", "", True),
+        ("-m", "-m/--members", "１２", True),
         ("-g", "-g/--group", "abc", False),
         ("-g", "-g/--group", ",", False),
         ("-g", "-g/--group", "1.5", False),

@@ -112,8 +112,8 @@ def save_cli_prefs(prefs: dict) -> None:
         json.dump(prefs, f, indent=2)
 
 
-def parse_int_list(value: str) -> list[int]:
-    """Parse IDs separated by commas, spaces or both.
+def _split_ids(value: str) -> list[str]:
+    """Split IDs separated by commas, spaces or both, keeping each as typed.
 
     Raises:
         ValueError: if the value holds no ID, or a part is not an unsigned
@@ -122,16 +122,21 @@ def parse_int_list(value: str) -> list[int]:
     parts = [part for part in re.split(r"[,\s]+", value) if part]
     if not parts or not all(part.isdecimal() for part in parts):
         raise ValueError(f"not a list of IDs: {value!r}")
-    return [int(part) for part in parts]
+    return parts
 
 
-def _id_list_argument(value: str) -> list[int]:
-    """``parse_int_list`` for argparse: a bad value is a usage error.
+def parse_int_list(value: str) -> list[int]:
+    """``_split_ids`` with the IDs as integers."""
+    return [int(part) for part in _split_ids(value)]
+
+
+def _id_list_argument(value: str) -> list[str]:
+    """``_split_ids`` for argparse: a bad value is a usage error.
 
     argparse names the option in front of the message and exits with code 2.
     """
     try:
-        return parse_int_list(value)
+        return _split_ids(value)
     except ValueError:
         raise argparse.ArgumentTypeError(
             get_string("arg_bad_ids").format(repr(value))
@@ -1761,11 +1766,18 @@ def main():
     include_offline = args.include_offline
     mode = "blog" if args.blog else "message"
 
-    # The parser has read the IDs; each -m value is a list of its own.
-    group_ids = list(dict.fromkeys(args.group or []))
-    member_ids = list(
-        dict.fromkeys(m_id for value in args.members or [] for m_id in value)
-    )
+    # The parser has checked the IDs and left them as typed; each -m value is a
+    # list of its own.
+    group_ids = list(dict.fromkeys(int(g_id) for g_id in args.group or []))
+    member_ids = [m_id for value in args.members or [] for m_id in value]
+    # A blog member ID is ASCII digits, as the official sites write it.
+    if args.blog:
+        for m_id in member_ids:
+            if not m_id.isascii():
+                parser.error(
+                    "argument -m/--members: "
+                    + get_string("arg_bad_ids").format(repr(m_id))
+                )
 
     exit_code = None
 
@@ -1804,6 +1816,12 @@ def main():
         blog_members_cache = wizard_config.get("_blog_members_cache")
     else:
         blog_members_cache = None
+
+    # Message member IDs are numbers. A blog member ID stays as typed: it goes
+    # into the request and selects the folder, and may start with a zero.
+    if mode != "blog":
+        member_ids = [int(m_id) for m_id in member_ids]
+    member_ids = list(dict.fromkeys(member_ids))
 
     # Defaults
     if not output_dir:
