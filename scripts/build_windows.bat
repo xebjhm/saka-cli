@@ -93,7 +93,13 @@ popd
 echo.
 echo [5/5] Copying artifacts back...
 if not exist "%BUILD_DIR%" mkdir "%BUILD_DIR%"
-copy /Y "%WORKSPACE_CLI%\dist\saka-cli-windows.exe" "%BUILD_DIR%\" >nul
+copy /Y "%WORKSPACE_CLI%\dist\saka-cli-*-windows.exe" "%BUILD_DIR%\" >nul
+if %ERRORLEVEL% neq 0 (
+    echo ERROR: Could not copy the executable!
+    popd
+    pause
+    exit /b 1
+)
 echo      Artifact copied to %BUILD_DIR%
 
 popd
@@ -101,7 +107,7 @@ popd
 echo.
 echo ============================================
 echo  Build complete!
-echo  Executable: %BUILD_DIR%\saka-cli-windows.exe
+echo  Executable: %BUILD_DIR%\saka-cli-VERSION-windows.exe
 echo ============================================
 echo.
 REM Only pause if manually double-clicked (detection hard in bat, so removing for automation)

@@ -259,11 +259,11 @@ class TestParseIntList:
 
 
 class TestCleanupWizardDeletesAllGroups:
-    """Tests that cleanup_wizard() calls delete_session for every Group value."""
+    """Tests that cleanup_wizard() calls delete_session_strict for every Group value."""
 
     @pytest.mark.asyncio
     async def test_cleanup_deletes_all_group_sessions(self):
-        """cleanup_wizard() iterates over all Group enum values and calls delete_session for each."""
+        """cleanup_wizard() iterates over all Group enum values and calls delete_session_strict for each."""
         cli = SakaCLI(group=Group.NOGIZAKA46)
 
         with (
@@ -276,14 +276,14 @@ class TestCleanupWizardDeletesAllGroups:
         ):
             await cli.cleanup_wizard()
 
-            # Collect all delete_session calls
-            delete_calls = MockTM.return_value.delete_session.call_args_list
+            # Collect all delete_session_strict calls
+            delete_calls = MockTM.return_value.delete_session_strict.call_args_list
             deleted_services = [c.args[0] for c in delete_calls]
 
-            # Every Group enum value must have been passed to delete_session
+            # Every Group enum value must have been passed to delete_session_strict
             for g in Group:
                 assert g.value in deleted_services, (
-                    f"delete_session was not called for Group.{g.name} ('{g.value}')"
+                    f"delete_session_strict was not called for Group.{g.name} ('{g.value}')"
                 )
 
     @pytest.mark.asyncio
@@ -300,7 +300,7 @@ class TestCleanupWizardDeletesAllGroups:
             with patch("saka_cli.cli.logger"):
                 await cli.cleanup_wizard()
 
-            MockTM.return_value.delete_session.assert_not_called()
+            MockTM.return_value.delete_session_strict.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

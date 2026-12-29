@@ -1,16 +1,18 @@
 import asyncio
+import html
 import argparse
 import contextlib
 import os
 import signal
 import time
 import json
+import re
 import traceback
 import sys
 import structlog
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from tqdm import tqdm
 from datetime import datetime, timedelta, timezone
 import locale
@@ -93,6 +95,23 @@ DEFAULT_CONFIG = "config.json"
 # so it cannot collide with them and sorts after them.
 UNDATED_BLOG_DATE = "undated"
 CLI_PREFS_FILE = "cli_preferences.json"
+# A src or href attribute in the HTML of a blog post: start, quote, address.
+_ADDRESS_ATTRIBUTE = re.compile(
+    r"""(\b(?:src|href)\s*=\s*)(["'])([^"']+)\2""", re.IGNORECASE
+)
+
+# What version 0.1.1 wrote, and all that --cleanup removes of it: keyring entries
+# under this service name, one per service, and in the settings folder of the same
+# name the browser profile (auth_data) and these files. The desktop app of that
+# time shared the folder, so anything else in it stays.
+OLD_STORE_NAME = "pyhako"
+OLD_SERVICES = ("hinatazaka46", "nogizaka46", "sakurazaka46")
+OLD_SETTINGS_FILES = (
+    "config_hinatazaka46.json",
+    "config_nogizaka46.json",
+    "config_sakurazaka46.json",
+    "cli_preferences.json",
+)
 
 
 def get_cli_prefs_file() -> Path:
@@ -194,11 +213,225 @@ def save_cli_prefs(prefs: dict) -> None:
     _write_settings(get_cli_prefs_file(), prefs)
 
 
+def _split_ids(value: str) -> list[str]:
+    """Split IDs separated by commas, spaces or both, keeping each as typed.
+
+    Raises:
+        ValueError: if the value holds no ID, or a part is not an unsigned
+            whole number.
+    """
+    parts = [part for part in re.split(r"[,\s]+", value) if part]
+    if not parts or not all(part.isdecimal() for part in parts):
+        raise ValueError(f"not a list of IDs: {value!r}")
+    return parts
+
+
 def parse_int_list(value: str) -> list[int]:
-    """Parse comma or space-separated integers."""
-    if "," in value:
-        return [int(x.strip()) for x in value.split(",") if x.strip()]
-    return [int(value)]
+    """``_split_ids`` with the IDs as integers."""
+    return [int(part) for part in _split_ids(value)]
+
+
+def _id_list_argument(value: str) -> list[str]:
+    """``_split_ids`` for argparse: a bad value is a usage error.
+
+    argparse names the option in front of the message and exits with code 2.
+    """
+    try:
+        return _split_ids(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            get_string("arg_bad_ids").format(repr(value))
+        ) from None
+
+
+def _old_data_dir() -> Path:
+    """The settings folder of version 0.1.1. Looking it up does not create it."""
+    import platform
+
+    system = platform.system()
+    if system == "Windows":
+        return Path.home() / "AppData" / "Roaming" / OLD_STORE_NAME
+    if system == "Darwin":
+        return Path.home() / "Library" / "Application Support" / OLD_STORE_NAME
+    return Path.home() / ".local" / "share" / OLD_STORE_NAME
+
+
+def _remove_old_signins() -> tuple[int, bool]:
+    """Delete the sign-ins version 0.1.1 stored, one entry per service.
+
+    They are in the system keyring or, where that did not work, in the plaintext
+    store of ``keyrings.alt``; both are looked at.
+
+    Returns:
+        How many entries were removed, and whether one may still be stored.
+    """
+    import keyring
+    from keyring.errors import NoKeyringError
+
+    stores = [keyring.get_keyring]
+    try:
+        from keyrings.alt.file import PlaintextKeyring
+
+        stores.append(PlaintextKeyring)
+    except ImportError:
+        logger.debug("cleanup_no_plaintext_store")
+
+    removed, left = 0, False
+    for open_store in stores:
+        for service in OLD_SERVICES:
+            try:
+                store = open_store()
+                if store.get_password(OLD_STORE_NAME, service) is None:
+                    continue
+                try:
+                    store.delete_password(OLD_STORE_NAME, service)
+                except Exception as e:  # reading it back decides
+                    logger.debug(
+                        "cleanup_delete_refused",
+                        group=service,
+                        error_type=type(e).__name__,
+                    )
+                if store.get_password(OLD_STORE_NAME, service) is None:
+                    removed += 1
+                    continue
+                left = True
+                logger.warning("cleanup_item_failed", kind="old_signin", group=service)
+            except NoKeyringError:  # no system keyring: nothing is in it
+                logger.debug("cleanup_no_system_keyring")
+                break
+            except Exception as e:
+                left = True
+                logger.warning(
+                    "cleanup_item_failed",
+                    kind="old_signin",
+                    group=service,
+                    error_type=type(e).__name__,
+                )
+    return removed, left
+
+
+def _remove_signins() -> tuple[int, bool]:
+    """Delete the stored sign-in of every service (SakaDesk uses the same ones).
+
+    Returns:
+        How many were removed, and whether one may still be stored.
+    """
+    from keyring.errors import NoKeyringError
+    from pysaka.credentials import NoSecureKeyringError, TokenManager
+
+    try:
+        try:
+            tokens = TokenManager()
+        except NoSecureKeyringError as e:
+            if not isinstance(e.__cause__, NoKeyringError):
+                raise  # there is a keyring, and it cannot be asked
+            # No system keyring: a sign-in can only be in the plaintext store.
+            tokens = TokenManager(allow_plaintext_fallback=True)
+    except Exception as e:
+        logger.warning(
+            "cleanup_item_failed", kind="signin", error_type=type(e).__name__
+        )
+        return 0, True
+
+    removed, left = 0, False
+    for group in Group:
+        try:
+            if tokens.delete_session_strict(group.value):
+                removed += 1
+        except Exception as e:
+            left = True
+            logger.warning(
+                "cleanup_item_failed",
+                kind="signin",
+                group=group.value,
+                error_type=type(e).__name__,
+            )
+    return removed, left
+
+
+def _remove_folder(path: Path, kind: str, left: list[str]) -> None:
+    """Delete one folder and say so; on failure add ``kind`` to ``left``."""
+    import shutil
+
+    try:
+        shutil.rmtree(path)
+    except OSError as e:
+        logger.warning("cleanup_item_failed", kind=kind, error_type=type(e).__name__)
+        left.append(kind)
+    else:
+        logger.info(get_string("cleanup_removed").format(get_string(kind)))
+
+
+def _clear_old_profile(old_dir: Path, left: list[str]) -> list[Path]:
+    """Delete version 0.1.1's browser profile and list its settings files.
+
+    A link in place of the folder or of the profile is not followed: it stays,
+    and its kind is added to ``left``.
+
+    Returns:
+        The settings files of 0.1.1 that are there, for the caller to delete.
+    """
+    if old_dir.is_symlink():
+        logger.warning(
+            "cleanup_item_failed", kind="cleanup_kind_old_folder", reason="link"
+        )
+        left.append("cleanup_kind_old_folder")
+        return []
+    if not old_dir.is_dir():
+        return []
+    profile = old_dir / "auth_data"
+    if profile.is_symlink():
+        logger.warning(
+            "cleanup_item_failed", kind="cleanup_kind_browser", reason="link"
+        )
+        left.append("cleanup_kind_browser")
+    elif profile.exists():
+        _remove_folder(profile, "cleanup_kind_browser", left)
+    files = [old_dir / name for name in OLD_SETTINGS_FILES]
+    return [path for path in files if path.is_symlink() or path.exists()]
+
+
+def _remove_if_empty(old_dir: Path, left: list[str]) -> None:
+    """Delete version 0.1.1's settings folder when nothing is left in it."""
+    if old_dir.is_symlink() or not old_dir.is_dir():
+        return
+    try:
+        staying = sum(1 for _ in old_dir.iterdir())
+        if staying:  # not ours, or already reported
+            logger.debug("cleanup_old_folder_kept", entries=staying)
+            return
+        old_dir.rmdir()
+    except OSError as e:
+        logger.warning(
+            "cleanup_item_failed",
+            kind="cleanup_kind_old_folder",
+            error_type=type(e).__name__,
+        )
+        left.append("cleanup_kind_old_folder")
+    else:
+        logger.info(
+            get_string("cleanup_removed").format(get_string("cleanup_kind_old_folder"))
+        )
+
+
+def _use_saved_pictures(
+    content: str, saved: dict[str, str], absolute: Callable[[str], str]
+) -> str:
+    """Point every ``src`` and ``href`` of a saved picture at its local copy.
+
+    A post writes an address as the site sent it (Nogizaka46: often relative to
+    the site) or as the scraper rewrote it; ``absolute`` turns either into the
+    URL the picture was fetched from, which is what ``saved`` is keyed by. Other
+    addresses stay.
+    """
+
+    def swap(match: re.Match) -> str:
+        local = saved.get(absolute(html.unescape(match.group(3))))
+        if local is None:
+            return match.group(0)
+        return f"{match.group(1)}{match.group(2)}{local}{match.group(2)}"
+
+    return _ADDRESS_ATTRIBUTE.sub(swap, content)
 
 
 class SakaCLI:
@@ -452,6 +685,14 @@ class SakaCLI:
         return config
 
     async def cleanup_wizard(self):
+        """Ask, then remove the sign-ins and settings of this and the 0.1.1 tool.
+
+        The output folder is not touched.
+
+        Returns:
+            None when the person declined, False when something could not be
+            removed (and was named), True otherwise.
+        """
         import platform
 
         is_linux = platform.system() == "Linux"
@@ -465,92 +706,74 @@ class SakaCLI:
         confirm = input(get_string("cleanup_confirm"))
         if confirm.lower() != "y":
             logger.info(get_string("cleanup_aborted"))
-            return
+            return None
 
         logger.info(get_string("cleanup_removing"))
-        import shutil
+        left: list[str] = []  # String keys of the kinds that may still be there
 
-        # Remove auth_data from userData path
-        auth_path = get_auth_dir()
+        # Sign-ins. Version 0.1.1's first: opening pysaka's store can switch the
+        # keyring in use to the plaintext one.
+        old_signins, old_signin_left = _remove_old_signins()
+        signins, signin_left = _remove_signins()
+        if old_signins + signins:
+            logger.info(
+                get_string("cleanup_removed_signins").format(old_signins + signins)
+            )
+        if old_signin_left or signin_left:
+            left.append("cleanup_kind_signin")
+
+        # Browser session (not get_auth_dir(): that creates the folder)
+        auth_path = get_user_data_dir() / "auth_data"
         if auth_path.exists():
-            try:
-                shutil.rmtree(auth_path)
-                logger.info(get_string("cleanup_removed").format(auth_path))
-            except Exception as e:
-                logger.error(get_string("cleanup_fail").format(auth_path, e))
+            _remove_folder(auth_path, "cleanup_kind_browser", left)
 
-        # Remove ALL keys from Keyring
-        try:
-            from pysaka.credentials import TokenManager
-            from pysaka.client import Group
+        # Version 0.1.1's browser profile; its settings files go with ours below
+        old_dir = _old_data_dir()
+        old_settings = _clear_old_profile(old_dir, left)
 
-            cleaned_tokens = 0
-            # Iterate over all defined groups in the generic lib
-            for g in Group:
-                try:
-                    TokenManager().delete_session(g.value)
-                    cleaned_tokens += 1
-                except Exception as e:
-                    logger.debug(f"Could not delete session for {g.value}: {e}")
-
-            if cleaned_tokens > 0:
-                logger.info(
-                    get_string("cleanup_removed").format(
-                        f"{cleaned_tokens} Secure Token(s)"
-                    )
-                )
-        except Exception as e:
-            logger.warning(get_string("cleanup_secure_fail").format(e))
-
-        # Remove ALL config files (config_*.json)
-        # Assuming they are in the current working directory or same dir as the one loaded
-        config_dir = self.config_file.parent
-        # Find all files matching pattern
-        config_files = list(config_dir.glob("config_*.json"))
-
-        if config_files:
-            removed_count = 0
-            for cf in config_files:
-                try:
-                    cf.unlink()
-                    removed_count += 1
-                except Exception as e:
-                    logger.error(get_string("cleanup_fail").format(cf.name, e))
-
-            if removed_count > 0:
-                logger.info(
-                    get_string("cleanup_removed").format(
-                        f"{removed_count} Config File(s)"
-                    )
-                )
-        else:
-            # Just in case none matched glob but self.config_file exists (edge case)
-            if self.config_file.exists():
-                try:
-                    self.config_file.unlink()
-                    logger.info(
-                        get_string("cleanup_removed").format(self.config_file.name)
-                    )
-                except Exception as e:
-                    logger.error(
-                        get_string("cleanup_fail").format(self.config_file.name, e)
-                    )
-
-        # Remove global CLI preferences file
+        # Settings files of each service, and the preferences of this tool
+        settings = list(self.config_file.parent.glob("config_*.json"))
         prefs_file = get_cli_prefs_file()
         if prefs_file.exists():
+            settings.append(prefs_file)
+        settings += old_settings
+        removed_settings = 0
+        for settings_file in settings:
             try:
-                prefs_file.unlink()
-                logger.info(get_string("cleanup_removed").format(prefs_file.name))
-            except Exception as e:
-                logger.error(get_string("cleanup_fail").format(prefs_file.name, e))
+                settings_file.unlink()
+                removed_settings += 1
+            except OSError as e:
+                logger.warning(
+                    "cleanup_item_failed",
+                    kind="cleanup_kind_settings",
+                    error_type=type(e).__name__,
+                )
+        if removed_settings:
+            logger.info(get_string("cleanup_removed_settings").format(removed_settings))
+        if removed_settings < len(settings):
+            left.append("cleanup_kind_settings")
 
-        logger.info(get_string("cleanup_done"))
+        _remove_if_empty(old_dir, left)
+
+        left = list(dict.fromkeys(left))
+        logger.debug(
+            "cleanup_finished",
+            signins=signins,
+            old_signins=old_signins,
+            settings=removed_settings,
+            left=left,
+        )
+        if left:
+            kinds = ", ".join(get_string(kind) for kind in left)
+            logger.warning(get_string("cleanup_incomplete").format(kinds))
+        else:
+            logger.info(get_string("cleanup_done"))
         logger.info(get_string("cleanup_safe_note").format(self.output_dir))
 
         # Linux-only: Offer to remove Chrome
         if is_linux:
             logger.info(get_string("cleanup_linux_chrome_cmd"))
+        return not left
 
     async def setup_wizard(self) -> bool:
         """Open the browser for a sign-in and store the result.
@@ -964,7 +1187,7 @@ class SakaCLI:
                 async with dl_sem:
                     try:
                         await self._save_blog_html(
-                            session, entry, m_id, m_name, display_name
+                            session, entry, m_id, m_name, display_name, scraper
                         )
                     except Exception as e:  # cancellation is not an Exception
                         # One bad post must not end the others' download.
@@ -1057,11 +1280,20 @@ class SakaCLI:
         return True
 
     async def _save_blog_html(
-        self, session, entry, member_id: str, member_name: str, display_name: str
+        self,
+        session,
+        entry,
+        member_id: str,
+        member_name: str,
+        display_name: str,
+        scraper,
     ) -> Path:
         """
         Save a blog entry as HTML with downloaded images.
         For CLI users who want human-readable offline viewing.
+
+        ``scraper`` is the SDK scraper the post was read with; it makes the
+        addresses in the post absolute.
 
         Returns:
             Path to the saved directory.
@@ -1087,8 +1319,8 @@ class SakaCLI:
         base_dir.mkdir(parents=True, exist_ok=True)
 
         # Download Images & rewrite URLs
-        content = entry.content
         img_dir = base_dir / "images"
+        saved: dict[str, str] = {}  # Picture URL -> path inside the post folder
 
         if entry.images:
             img_dir.mkdir(exist_ok=True)
@@ -1099,7 +1331,6 @@ class SakaCLI:
                     ext = ext.split("?")[0]
                 img_name = f"img_{idx}.{ext}"
                 img_path = img_dir / img_name
-                local_path = f"./images/{img_name}"
 
                 try:
                     async with session.get(img_url) as resp:
@@ -1107,10 +1338,23 @@ class SakaCLI:
                             data = await resp.read()
                             async with aiofiles.open(img_path, "wb") as f:
                                 await f.write(data)
-                            content = content.replace(img_url, local_path)
-                except Exception as e:
-                    if logger:
-                        logger.warning(f"Failed to download image {img_url}: {e}")
+                            saved[img_url] = f"./images/{img_name}"
+                        else:
+                            logger.warning(
+                                "blog_picture_not_saved",
+                                post_id=entry.id,
+                                status=resp.status,
+                            )
+                except Exception as e:  # the type only: the text can hold a path
+                    logger.warning(
+                        "blog_picture_not_saved",
+                        post_id=entry.id,
+                        error_type=type(e).__name__,
+                    )
+
+        content = entry.content
+        if saved:
+            content = _use_saved_pictures(content, saved, scraper.normalize_url)
 
         # A post without a date gets no date line at all.
         date_line = (
@@ -2186,9 +2430,21 @@ def get_parser():
     parser.add_argument(
         "--include-offline", action="store_true", help=get_string("help_offline")
     )
-    parser.add_argument("-g", "--group", type=str, help=get_string("help_group"))
+    # "extend": a repeated option adds to the IDs given before it.
     parser.add_argument(
-        "-m", "--members", type=str, nargs="*", help=get_string("help_members")
+        "-g",
+        "--group",
+        type=_id_list_argument,
+        action="extend",
+        help=get_string("help_group"),
+    )
+    parser.add_argument(
+        "-m",
+        "--members",
+        type=_id_list_argument,
+        action="extend",
+        nargs="*",
+        help=get_string("help_members"),
     )
     parser.add_argument(
         "--cleanup", action="store_true", help=get_string("help_cleanup")
@@ -2269,16 +2525,18 @@ def main():
     include_offline = args.include_offline
     mode = "blog" if args.blog else "message"
 
-    # Parse group IDs (comma or space-separated)
-    group_ids = []
-    if args.group:
-        group_ids = parse_int_list(args.group)
-
-    # Parse member IDs (comma or space-separated, can be multiple args)
-    member_ids = []
-    if args.members:
-        for m in args.members:
-            member_ids.extend(parse_int_list(m))
+    # The parser has checked the IDs and left them as typed; each -m value is a
+    # list of its own.
+    group_ids = list(dict.fromkeys(int(g_id) for g_id in args.group or []))
+    member_ids = [m_id for value in args.members or [] for m_id in value]
+    # A blog member ID is ASCII digits, as the official sites write it.
+    if args.blog:
+        for m_id in member_ids:
+            if not m_id.isascii():
+                parser.error(
+                    "argument -m/--members: "
+                    + get_string("arg_bad_ids").format(repr(m_id))
+                )
 
     try:
         exit_code = _start(
@@ -2365,6 +2623,12 @@ def _start(
         # Blog members cache from wizard (avoids duplicate fetch)
         blog_members_cache = wizard_config.get("_blog_members_cache")
 
+    # Message member IDs are numbers. A blog member ID stays as typed: it goes
+    # into the request and selects the folder, and may start with a zero.
+    if mode != "blog":
+        member_ids = [int(m_id) for m_id in member_ids]
+    member_ids = list(dict.fromkeys(member_ids))
+
     # Defaults
     if not output_dir:
         output_dir = DEFAULT_OUTPUT
@@ -2376,7 +2640,7 @@ def _start(
     if args.cleanup:
         with _ctrl_c_stops_at_once():
             cleaned = asyncio.run(cli.cleanup_wizard())
-        return 1 if cleaned is False else None
+        return 1 if cleaned is False else None  # False: something stayed
 
     # Check ToS before proceeding to ANY operation that accesses the service
     if not cli.check_tos():

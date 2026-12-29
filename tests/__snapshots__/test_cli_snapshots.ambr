@@ -16,9 +16,12 @@
     -i, --interactive     Run in interactive wizard mode
     --include-offline     Include unsubscribed/past members
     -g GROUP, --group GROUP
-                          Filter by Group ID
+                          Group IDs to back up: numbers, separated by commas or
+                          spaces. Not used with --blog
     -m [MEMBERS ...], --members [MEMBERS ...]
-                          Filter by Member IDs
+                          Member IDs to back up: numbers, separated by commas or
+                          spaces. With --blog, the IDs from the official blog
+                          site
     --cleanup             Remove auth data and config files
     --lang {en,ja,zh-TW,zh-CN,yue}
                           Language (en, ja, zh-TW, zh-CN, yue)
