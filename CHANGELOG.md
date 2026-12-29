@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The exit code now tells you when a backup is not complete.** It is 1 when
+  something was refused or failed in this run, or when the backup could not
+  start (no keyring, a sign-in that did not finish, terms not accepted), and
+  the closing lines say what was left out. A blog picture that could not be
+  downloaded is not counted, and a run stopped with Ctrl+C still exits 0.
+- **A run that left something out no longer ends with "Done!".** It ends with
+  "Finished, but some things were left out:" and a list: rooms, files, blogs
+  and posts. Files that earlier runs gave up on are shown for information and
+  do not change the exit code.
+- Needs `pysaka` 0.5.0 or later (`pysaka.blog.BlogListError`,
+  `SkippedPost`, `get_blogs(..., skipped=)` and
+  `SyncManager.given_up_media()`); the lower bound in `pyproject.toml` is
+  `pysaka>=0.5.0`.
+
 ### Added
 - Rate-limit protection for the first full-history read: while any room still
   needs its scan, `SakaCLI._sync_rooms` sets `Client.timeline_min_interval` to
@@ -17,6 +32,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `timeline_min_interval` (0.4.6).
 
 ### Fixed
+- **One refused room, one failed blog page or a lost connection no longer ends
+  the whole run.** The run goes on with the next room or member and lists what
+  it could not read. Before, the first such failure stopped everything, or a
+  member's blog was cut short without a word.
+- **A blog post without a date no longer stops the blog backup.** It is saved
+  in a folder named `undated_<id>`, and its page has no date line. A post that
+  cannot be saved is counted as left out, and the other posts are still saved.
+- **The set-up wizard ends with one clear line when it is offline or
+  refused.** When the stored sign-in does not work, it offers the sign-in
+  window; if that fails too, it says so and stops instead of reporting that
+  no members were found.
+- **Running the test suite no longer touches your real settings.** The tests
+  used to delete the settings files in the home folder; they now run in a
+  temporary home, and a test that reaches for the real data folders or the
+  keyring fails.
 - Phase 2 (`SakaCLI._sync_room`) now syncs authors outside a room's current
   `get_members` list and posts without a `member_id` (member 0, the room
   author) via `SyncManager.extra_room_members`. Before, their messages were

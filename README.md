@@ -129,6 +129,12 @@ Select your group -> `Official Blog Backup` in the wizard.
 
 > **Note**: Replace `./saka-cli` with the actual binary name (e.g., `./saka-cli-0.1.1-linux` or `.\saka-cli-0.1.1-windows.exe`)
 
+### Exit code
+`1` means that something was refused or failed in this run, or that the backup could not start (for example
+no keyring, sign-in did not finish, or the terms were not accepted). The closing lines say what was left out, or show the error.
+
+Limits: a blog picture that could not be downloaded is not counted, and a run stopped with Ctrl+C exits `0`.
+
 ## Configuration
 Configuration is stored in `config_{group}.json` in the current working directory.
 - `auth_data/`: Browser context and cookies.

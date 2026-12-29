@@ -2064,7 +2064,7 @@ wheels = [
 
 [[package]]
 name = "pysaka"
-version = "0.4.6"
+version = "0.5.0"
 source = { editable = "../pysaka" }
 dependencies = [
     { name = "aiofiles" },
