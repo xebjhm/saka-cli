@@ -2,6 +2,7 @@ import asyncio
 import argparse
 import contextlib
 import os
+import signal
 import time
 import json
 import traceback
@@ -26,6 +27,7 @@ from pysaka import (
     RateLimitedError,
 )
 from pysaka.blog import BlogListError, SkippedPost
+from pysaka.credentials import CredentialStoreError
 
 from saka_cli.logging_setup import setup_logging
 from saka_cli.strings import get_string, set_language, get_language
@@ -92,23 +94,97 @@ def get_cli_prefs_file() -> Path:
     Stores settings that apply across all groups: language, output directory, etc.
     Location: {user_data_dir}/cli_preferences.json
     """
-    return get_user_data_dir() / CLI_PREFS_FILE
+    return _settings_folder() / CLI_PREFS_FILE
+
+
+class SettingsError(Exception):
+    """The settings cannot be used. The text is the line to show the person.
+
+    Attributes:
+        reason: ``"damaged"`` (a file does not hold settings) or ``"no_access"``
+            (a file or the folder cannot be read, made or written).
+    """
+
+    def __init__(self, reason: str, path: Path):
+        try:
+            place = "~/" + path.relative_to(Path.home()).as_posix()
+        except ValueError:  # outside the home folder
+            place = path.name
+        super().__init__(get_string(f"settings_{reason}").format(place))
+        self.reason = reason
+
+
+def _settings_folder() -> Path:
+    """The folder of all settings files, made when it is missing.
+
+    Raises:
+        SettingsError: The folder cannot be made.
+    """
+    try:
+        return get_user_data_dir()
+    except OSError as e:
+        raise SettingsError("no_access", Path(e.filename or "pysaka")) from e
+
+
+def _read_settings(path: Path) -> dict:
+    """The content of a settings file, ``{}`` when there is none.
+
+    Raises:
+        SettingsError: The file is damaged or cannot be read.
+    """
+    try:
+        if not path.exists():
+            return {}
+        with open(path, "r", encoding="utf-8") as f:
+            settings = json.load(f)
+    except OSError as e:
+        raise SettingsError("no_access", path) from e
+    except ValueError as e:  # not JSON, or not UTF-8
+        raise SettingsError("damaged", path) from e
+    if not isinstance(settings, dict):
+        raise SettingsError("damaged", path)
+    return settings
+
+
+def _write_settings(path: Path, settings: dict) -> None:
+    """Write a settings file.
+
+    Raises:
+        SettingsError: The file cannot be written.
+    """
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+    except OSError as e:
+        raise SettingsError("no_access", path) from e
+
+
+@contextlib.contextmanager
+def _ctrl_c_stops_at_once():
+    """Make Ctrl+C raise ``KeyboardInterrupt`` where the program is.
+
+    ``asyncio.run`` turns the first Ctrl+C into a cancellation, which a question
+    asked with ``input`` would not notice until it is answered. Main thread only.
+    """
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGINT, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def load_cli_prefs() -> dict:
-    """Load global CLI preferences."""
-    prefs_file = get_cli_prefs_file()
-    if prefs_file.exists():
-        with open(prefs_file, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+    """Load global CLI preferences. Raises ``SettingsError``."""
+    return _read_settings(get_cli_prefs_file())
 
 
 def save_cli_prefs(prefs: dict) -> None:
-    """Save global CLI preferences."""
-    prefs_file = get_cli_prefs_file()
-    with open(prefs_file, "w", encoding="utf-8") as f:
-        json.dump(prefs, f, indent=2)
+    """Save global CLI preferences. Raises ``SettingsError``."""
+    _write_settings(get_cli_prefs_file(), prefs)
 
 
 def parse_int_list(value: str) -> list[int]:
@@ -126,25 +202,26 @@ class SakaCLI:
         self.group = group
         # Store config in user data directory for consistent location across platforms
         # Windows: %APPDATA%/pysaka, macOS: ~/Library/Application Support/pysaka, Linux: ~/.local/share/pysaka
-        self.config_file = get_user_data_dir() / f"config_{group.value}.json"
+        self.config_file = _settings_folder() / f"config_{group.value}.json"
         self.client: Optional[Client] = None
         self.manager = None
 
     def load_config(self) -> dict:
-        if self.config_file.exists():
-            with open(self.config_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        return {}
+        """The settings of this service. Raises ``SettingsError``."""
+        return _read_settings(self.config_file)
 
     def save_config(self, config: dict):
-        with open(self.config_file, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
+        """Save the settings of this service. Raises ``SettingsError``."""
+        _write_settings(self.config_file, config)
 
     def show_session_expired(self):
         """
         Display a user-friendly session expired message.
         Similar to the official app: clean, clear, and actionable.
         Uses a simple format that works reliably across all terminals.
+
+        Raises:
+            EOFError: Nobody can press Enter, because the input is closed.
         """
         line = "─" * 62
 
@@ -163,12 +240,16 @@ class SakaCLI:
         print()
         print(f"  {line}")
         print()
-        input(get_string("session_expired_prompt"))
+        with _ctrl_c_stops_at_once():
+            input(get_string("session_expired_prompt"))
 
     def check_tos(self) -> bool:
         """
         Check if user agreed to ToS. If not, prompt and block.
         Returns True if agreed, False if declined.
+
+        Raises:
+            EOFError: The question cannot be asked, because the input is closed.
         """
         config = self.load_config()
         if config.get("tos_agreed"):
@@ -188,11 +269,7 @@ class SakaCLI:
         print(get_string("tos_warn").format(link))
 
         # Block
-        try:
-            choice = input(get_string("tos_prompt")).strip().lower()
-        except EOFError:
-            # Handle non-interactive environments that didn't pre-agree
-            choice = "n"
+        choice = input(get_string("tos_prompt")).strip().lower()
 
         if choice == "y":
             config["tos_agreed"] = True
@@ -202,10 +279,24 @@ class SakaCLI:
             print(get_string("tos_declined"))
             return False
 
-    def run_interactive_wizard(self, force_lang=False):
+    def run_interactive_wizard(
+        self, force_lang=False, service=None, output_dir=None, include_offline=False
+    ):
         """
         Interactive wizard to gather configuration from the user.
-        Returns a dictionary with configuration keys.
+
+        Args:
+            force_lang: The language was given on the command line; do not ask.
+            service, output_dir, include_offline: What the command line gave.
+                Pressing Enter at their questions keeps them.
+
+        Returns:
+            A dictionary with configuration keys. ``_failed`` is set when a member
+            list could not be read, which has been reported.
+
+        Raises:
+            EOFError: A question cannot be asked, because the input is closed.
+            SettingsError: The settings cannot be read or saved.
         """
         # USE PRINT FOR UI ELEMENTS
         print(get_string("interactive_title"))
@@ -241,14 +332,15 @@ class SakaCLI:
             save_cli_prefs(prefs)
 
         # 0. Service Selection
-        print(get_string("interactive_service"), end="")
+        services = ["nogizaka46", "sakurazaka46", "hinatazaka46"]
+        default_service = service if service in services else services[0]
+        default_choice = services.index(default_service) + 1
+        print(get_string("interactive_service").format(default_choice), end="")
         service_choice = input().strip()
-        if service_choice == "2":
-            config["service"] = "sakurazaka46"
-        elif service_choice == "3":
-            config["service"] = "hinatazaka46"
+        if service_choice in ("1", "2", "3"):
+            config["service"] = services[int(service_choice) - 1]
         else:
-            config["service"] = "nogizaka46"
+            config["service"] = default_service
 
         # [Fix] Check ToS immediately after service selection (before proceeding)
         # We need to check the config for the SELECTED service, not the default one.
@@ -258,8 +350,9 @@ class SakaCLI:
             sys.exit(1)  # Declined: nothing is backed up
 
         # 1. Output Directory
-        user_out = input(get_string("interactive_out").format(DEFAULT_OUTPUT)).strip()
-        config["output_dir"] = user_out if user_out else DEFAULT_OUTPUT
+        default_out = output_dir or DEFAULT_OUTPUT
+        user_out = input(get_string("interactive_out").format(default_out)).strip()
+        config["output_dir"] = user_out if user_out else default_out
 
         # Mode Selection (all groups support blog backup)
         mode = "message"
@@ -290,15 +383,12 @@ class SakaCLI:
             for m_id, m_name in members.items():
                 print(f"[{m_id}] {m_name}")
 
-            sel = input(get_string("blog_id_prompt")).strip()
-            if sel:
-                try:
-                    config["members"] = [int(x) for x in sel.replace(",", " ").split()]
-                except ValueError:
-                    logger.warning("Invalid IDs, selecting all.")
-                    config["members"] = []
-            else:
-                config["members"] = []
+            # Kept as typed: a blog member id can start with a zero.
+            chosen = input(get_string("blog_id_prompt")).replace(",", " ").split()
+            if not all(m_id.isascii() and m_id.isdecimal() for m_id in chosen):
+                logger.warning("Invalid IDs, selecting all.")
+                chosen = []
+            config["members"] = chosen
 
             # Cache members to avoid duplicate fetch in run_blog_backup
             config["_blog_members_cache"] = members
@@ -307,46 +397,17 @@ class SakaCLI:
             return config
 
         # 2. Offline Members
-        user_off = input(get_string("interactive_offline")).strip().lower()
-        config["include_offline"] = user_off == "y"
+        offline_prompt = get_string("interactive_offline")
+        if include_offline:
+            offline_prompt = offline_prompt.replace("[y/N]", "[Y/n]")
+        user_off = input(offline_prompt).strip().lower()
+        config["include_offline"] = user_off == "y" if user_off else include_offline
 
         # 3. Fetch and display subscribed members
         print(get_string("msg_fetching_members"))
         msg_cli = SakaCLI(group=Group(config["service"]))
-        try:
-            try:
-                members = asyncio.run(
-                    msg_cli.fetch_msg_members(config["include_offline"])
-                )
-            except AuthError:  # a new sign-in overwrites the stored one
-                print(get_string("session_expired_prompt"))
-                try:
-                    # Reuse the robust setup wizard for login (handles Chrome install, config, etc.)
-                    asyncio.run(msg_cli.setup_wizard())
-
-                    # Re-initialize client to pick up the newly saved credentials from storage
-                    # This ensures we have a clean state with the fresh token/cookies
-                    msg_cli = SakaCLI(group=Group(config["service"]))
-                except Exception as e:
-                    logger.error(
-                        get_string("run_sign_in_failed"), error_type=type(e).__name__
-                    )
-                    config["_failed"] = True
-                    print(get_string("interactive_end"))
-                    return config
-
-                # Retry fetching members
-                members = asyncio.run(
-                    msg_cli.fetch_msg_members(config["include_offline"])
-                )
-        except (ApiError, AuthError) as e:
-            # A sign-in problem does not go away by waiting.
-            key = (
-                "run_sign_in_failed"
-                if isinstance(e, AuthError)
-                else "run_groups_unavailable"
-            )
-            logger.error(get_string(key), error_type=type(e).__name__)
+        members = asyncio.run(msg_cli.list_msg_members(config["include_offline"]))
+        if members is None:
             config["_failed"] = True
             print(get_string("interactive_end"))
             return config
@@ -491,6 +552,9 @@ class SakaCLI:
             True when a new sign-in was stored. False, after saying why, when
             Chrome is missing, the browser could not be opened, the sign-in did
             not finish or the credential store refused it.
+
+        Raises:
+            SettingsError: The settings cannot be read or saved.
         """
         import platform
 
@@ -502,7 +566,10 @@ class SakaCLI:
         logger.info(get_string("setup_browser"))
 
         # Use platform-specific user data directory for browser session
-        auth_dir = get_auth_dir()
+        try:
+            auth_dir = get_auth_dir()
+        except OSError as e:
+            raise SettingsError("no_access", Path(e.filename or "auth_data")) from e
         logger.info(get_string("setup_auth_dir").format(auth_dir))
 
         async def open_sign_in():
@@ -663,55 +730,103 @@ class SakaCLI:
             scraper = get_scraper(self.group, session)
             return await scraper.get_members()
 
-    async def fetch_msg_members(self, include_offline: bool = False) -> list[dict]:
+    async def fetch_msg_members(
+        self, include_offline: bool = False
+    ) -> Optional[list[dict]]:
         """
         Fetch subscribed message members from the API.
-        Requires valid authentication.
+
+        The caller has checked that the terms were accepted.
 
         Returns:
-            List of group dicts with 'id' and 'name' (member info).
+            List of group dicts with 'id', 'name' (member info) and 'state' (of the
+            subscription, None when the service gave none). Closed rooms are left
+            out: nothing can be read from them. None when no sign-in is stored.
 
         Raises:
             ApiError: The service refused or failed the group list.
             AuthError: The stored sign-in no longer works.
+            CredentialStoreError: The keyring cannot be used.
         """
         import aiohttp
         from pysaka.credentials import TokenManager
 
         config = self.load_config()
-        if not config.get("tos_agreed"):
-            return []
-
         try:
             tokens = TokenManager()
             token_data = tokens.load_session(self.group.value)
-            if not token_data:
-                return []
-
-            client = self._make_client(config, token_data, tokens)
-            self.client = client
-
-            async with aiohttp.ClientSession() as session:
-                groups = await client.get_groups(
-                    session, include_inactive=include_offline
-                )
-                # Extract member info: id, name, and subscription state
-                members = []
-                for g in groups:
-                    members.append(
-                        {
-                            "id": g.get("id"),
-                            "name": g.get("name", f"Member_{g.get('id')}"),
-                            "state": g.get("subscription", {}).get("state"),
-                        }
-                    )
-                return members
-        except (ApiError, AuthError):
-            raise  # not "no members": the caller says what happened
         except Exception as e:
-            if logger:
-                logger.warning(f"Failed to fetch members: {e}")
-            return []
+            raise CredentialStoreError("unavailable", type(e).__name__) from e
+        if not token_data or not token_data.get("access_token"):
+            return None
+
+        client = self._make_client(config, token_data, tokens)
+        self.client = client
+        async with aiohttp.ClientSession() as session:
+            groups = await client.get_groups(session, include_inactive=include_offline)
+
+        open_groups = [g for g in groups if g.get("state") != "closed"]
+        logger.debug(
+            "member_list_read",
+            service=self.group.value,
+            rooms=len(open_groups),
+            closed=len(groups) - len(open_groups),
+        )
+        return [
+            {
+                "id": g.get("id"),
+                "name": g.get("name", f"Member_{g.get('id')}"),
+                "state": (g.get("subscription") or {}).get("state"),
+            }
+            for g in open_groups
+        ]
+
+    async def list_msg_members(self, include_offline: bool) -> Optional[list[dict]]:
+        """``fetch_msg_members``, with the sign-in step first when it is needed.
+
+        Returns:
+            The members, or None, after saying why, when the list could not be read.
+        """
+        service = self.group.value
+        failure: Optional[Exception] = None
+        try:
+            try:
+                members = await self.fetch_msg_members(include_offline)
+                if members is not None:
+                    return members
+                logger.info(get_string("msg_sign_in_first"), service=service)
+            except AuthError as e:
+                logger.warning(
+                    get_string("run_auth_expired"),
+                    service=service,
+                    error_type=type(e).__name__,
+                )
+
+            try:
+                signed_in = await self.setup_wizard()
+            except SettingsError:
+                raise
+            except Exception as e:
+                signed_in, failure = False, e
+            if signed_in:
+                members = await self.fetch_msg_members(include_offline)
+                if members is not None:
+                    return members
+            key = "run_sign_in_failed"
+        except AuthError as e:  # the new sign-in is refused too
+            key, failure = "run_sign_in_failed", e
+        except ApiError as e:
+            key, failure = "run_groups_unavailable", e
+        except CredentialStoreError as e:
+            logger.error(get_string("error_secure_storage").format(e.error_type))
+            key, failure = "error_keyring_required", e
+        logger.error(
+            get_string(key),
+            service=service,
+            error_type=type(failure).__name__ if failure else None,
+            status=getattr(failure, "status_code", None),
+        )
+        return None
 
     async def run_blog_backup(self, member_ids=None, members_cache=None):
         """Run blog backup for selected members with parallel downloads.
@@ -1475,8 +1590,8 @@ h1 {{ margin-bottom: 0.5em; }}
         """Set ``self.client`` to a client whose sign-in the service accepts.
 
         Renews the stored sign-in. When the service refuses it, opens the sign-in
-        step and checks the new one. When the service cannot be asked, the sign-in
-        step stays closed.
+        step and checks the new one. When the service cannot be asked, or nobody can
+        answer the question before the sign-in step, that step stays closed.
 
         Returns:
             False, after saying why, when the backup cannot go on.
@@ -1513,6 +1628,9 @@ h1 {{ margin-bottom: 0.5em; }}
                 return False
             logger.info(get_string("run_auth_verified"))
             return True
+        except EOFError:  # nobody can answer the question about the ended session
+            logger.error(get_string("input_closed"), service=service)
+            return False
         except ApiError as e:
             logger.error(
                 get_string("run_service_unavailable"),
@@ -1816,17 +1934,66 @@ def main():
         for m in args.members:
             member_ids.extend(parse_int_list(m))
 
-    exit_code = None
+    try:
+        exit_code = _start(
+            args,
+            service_str=service_str,
+            output_dir=output_dir,
+            include_offline=include_offline,
+            mode=mode,
+            group_ids=group_ids,
+            member_ids=member_ids,
+        )
+    except KeyboardInterrupt:
+        logger.warning(get_string("run_interrupted"))
+        exit_code = None
+    except EOFError:  # from input()
+        logger.error(get_string("input_closed"))
+        exit_code = 1
+    except SettingsError as e:
+        logger.error(str(e), reason=e.reason, error_type=type(e.__cause__).__name__)
+        exit_code = 1
+    except Exception as e:
+        logger.critical(get_string("run_fatal").format(e))
+        logger.debug(traceback.format_exc())
+        exit_code = 1
+
+    if args.interactive and sys.platform == "win32":
+        # Keeps the window open to read. Everything is done, so the exit code stays.
+        try:
+            input(get_string("interactive_exit"))
+        except (EOFError, KeyboardInterrupt) as e:
+            logger.debug("exit_pause_ended", error_type=type(e).__name__)
+    return exit_code
+
+
+def _start(
+    args, *, service_str, output_dir, include_offline, mode, group_ids, member_ids
+) -> Optional[int]:
+    """Run the wizard where it is needed, then the backup or the cleanup.
+
+    Returns:
+        The exit code: 1 when something failed or was left out, else None.
+
+    Raises:
+        KeyboardInterrupt: Ctrl+C, at a question or anywhere else.
+        EOFError: A question cannot be asked, because the input is closed.
+        SettingsError: The settings cannot be read or saved.
+    """
+    blog_members_cache = None
 
     # Interactive Mode overrides
     # Enable if explicitly requested OR implicitly if no service specified (and not cleanup)
     if args.interactive or (not args.service and not args.cleanup):
         cli_dummy = SakaCLI()  # Temp instance to run wizard
-        wizard_config = cli_dummy.run_interactive_wizard(force_lang=bool(args.lang))
+        wizard_config = cli_dummy.run_interactive_wizard(
+            force_lang=bool(args.lang),
+            service=service_str,
+            output_dir=output_dir,
+            include_offline=include_offline,
+        )
 
         if wizard_config.get("_failed"):  # already reported; nothing to run
-            if args.interactive and sys.platform == "win32":
-                input(get_string("interactive_exit"))
             return 1
 
         service_str = wizard_config.get("service", service_str)
@@ -1851,8 +2018,6 @@ def main():
 
         # Blog members cache from wizard (avoids duplicate fetch)
         blog_members_cache = wizard_config.get("_blog_members_cache")
-    else:
-        blog_members_cache = None
 
     # Defaults
     if not output_dir:
@@ -1860,40 +2025,27 @@ def main():
     if not service_str:
         service_str = "nogizaka46"  # Default is now Nogizaka46
 
-    target_group = Group(service_str)
-
-    cli = SakaCLI(output_dir=output_dir, group=target_group)
+    cli = SakaCLI(output_dir=output_dir, group=Group(service_str))
 
     if args.cleanup:
-        asyncio.run(cli.cleanup_wizard())
-        return
+        with _ctrl_c_stops_at_once():
+            cleaned = asyncio.run(cli.cleanup_wizard())
+        return 1 if cleaned is False else None
 
     # Check ToS before proceeding to ANY operation that accesses the service
     if not cli.check_tos():
         return 1  # nothing was backed up
 
-    try:
-        complete = asyncio.run(
-            cli.run(
-                group_ids=group_ids if group_ids else None,
-                member_ids=member_ids if member_ids else None,
-                include_offline=include_offline,
-                mode=mode,
-                blog_members_cache=blog_members_cache,
-            )
+    complete = asyncio.run(
+        cli.run(
+            group_ids=group_ids if group_ids else None,
+            member_ids=member_ids if member_ids else None,
+            include_offline=include_offline,
+            mode=mode,
+            blog_members_cache=blog_members_cache,
         )
-        if complete is False:
-            exit_code = 1
-    except KeyboardInterrupt:
-        logger.warning(get_string("run_interrupted"))
-    except Exception as e:
-        logger.critical(get_string("run_fatal").format(e))
-        logger.debug(traceback.format_exc())
-        exit_code = 1
-
-    if args.interactive and sys.platform == "win32":
-        input(get_string("interactive_exit"))
-    return exit_code
+    )
+    return 1 if complete is False else None
 
 
 if __name__ == "__main__":
