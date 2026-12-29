@@ -7,14 +7,25 @@ This builds the CLI executable locally, same as CI/CD.
 Usage:
     uv run python scripts/build_local.py [--clean]
 
-The built executable will be in: dist/saka-cli (or dist/saka-cli.exe on Windows)
+The built executable will be in dist/, named as build.spec names it:
+saka-cli-<version>-linux (or saka-cli-<version>-windows.exe on Windows).
 """
 
 import subprocess
 import sys
 import shutil
 import platform
+import tomllib
 from pathlib import Path
+
+
+def get_exe_path(project_root: Path) -> Path:
+    """The file build.spec produces: dist/saka-cli-<version>-<platform>."""
+    with open(project_root / "pyproject.toml", "rb") as f:
+        version = tomllib.load(f)["project"]["version"]
+    if platform.system() == "Windows":
+        return project_root / "dist" / f"saka-cli-{version}-windows.exe"
+    return project_root / "dist" / f"saka-cli-{version}-linux"
 
 
 def main():
@@ -53,23 +64,9 @@ def main():
         print("❌ Build failed!")
         sys.exit(1)
 
-    # Determine output name
-    if platform.system() == "Windows":
-        exe_name = "saka-cli-windows.exe"
-        original_name = "saka-cli.exe"
-    else:
-        exe_name = "saka-cli-linux"
-        original_name = "saka-cli"
+    exe_path = get_exe_path(project_root)
 
-    # Rename/Move to standard name
-    original_path = dist_dir / original_name
-    exe_path = dist_dir / exe_name
-
-    if original_path.exists():
-        # Rename if distinct
-        if original_path != exe_path:
-            shutil.move(str(original_path), str(exe_path))
-
+    if exe_path.exists():
         print("✅ Build successful!")
         print(f"   Output: {exe_path}")
         print(f"   Size: {exe_path.stat().st_size / 1024 / 1024:.1f} MB")
@@ -78,7 +75,7 @@ def main():
         print(f"   1. Test: {exe_path} --help")
         print(f"   2. Run:  {exe_path} -s hinatazaka46")
     else:
-        print(f"❌ Expected output not found: {original_path}")
+        print(f"❌ Expected output not found: {exe_path}")
         sys.exit(1)
 
 

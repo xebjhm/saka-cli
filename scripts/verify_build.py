@@ -18,16 +18,12 @@ import platform
 import sys
 from pathlib import Path
 
+import build_local  # in this script's folder
+
 
 def get_exe_path() -> Path:
     """Get path to built executable."""
-    project_root = Path(__file__).parent.parent
-    dist_dir = project_root / "dist"
-
-    if platform.system() == "Windows":
-        return dist_dir / "saka-cli-windows.exe"
-    else:
-        return dist_dir / "saka-cli-linux"
+    return build_local.get_exe_path(Path(__file__).parent.parent)
 
 
 def run_command(args: list[str], timeout: int = 30) -> tuple[int, str, str]:
