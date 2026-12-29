@@ -17,10 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Finished, but some things were left out:" and a list: rooms, files, blogs
   and posts. Files that earlier runs gave up on are shown for information and
   do not change the exit code.
-- Needs the `pysaka` release after 0.4.10 (`pysaka.blog.BlogListError`,
+- Needs `pysaka` 0.5.0 or later (`pysaka.blog.BlogListError`,
   `SkippedPost`, `get_blogs(..., skipped=)` and
-  `SyncManager.given_up_media()`); the lower bound in `pyproject.toml` rises
-  with that release.
+  `SyncManager.given_up_media()`); the lower bound in `pyproject.toml` is
+  `pysaka>=0.5.0`.
 
 ### Added
 - Rate-limit protection for the first full-history read: while any room still
