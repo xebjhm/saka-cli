@@ -4,6 +4,7 @@ The real ``SyncManager`` writes to ``tmp_path``; only the network client is a
 fake, and conftest.py isolates the home folder and the keyring.
 """
 
+import asyncio
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,10 +25,10 @@ ROOM = {"id": 79, "name": "部屋 🌸"}
 MEMBER = {"id": 7, "name": "テスト"}
 
 
-def picture(message_id: int, day: int = 1) -> dict:
+def picture(message_id: int, day: int = 1, member_id: int = MEMBER["id"]) -> dict:
     return {
         "id": message_id,
-        "member_id": MEMBER["id"],
+        "member_id": member_id,
         "type": "picture",
         "state": "published",
         "text": f"写真 {message_id} 🌸",
@@ -37,7 +38,11 @@ def picture(message_id: int, day: int = 1) -> dict:
 
 
 class FakeClient:
-    """One room with one member. Downloads write ``body``; nothing is sent."""
+    """One room with one listed member; nothing is sent.
+
+    Downloads write ``body``, fail for the file names in ``unavailable``, and
+    are cut off (as by Ctrl+C) while ``interrupted`` is set.
+    """
 
     def __init__(self, messages, room=ROOM, member=MEMBER, body=b"picture"):
         self.access_token = "at"
@@ -47,7 +52,9 @@ class FakeClient:
         self.messages = messages
         self.body = body
         self.timeline_reads: list = []
-        self.downloaded: list = []
+        self.downloaded: list = []  # names of the files asked for
+        self.unavailable: set = set()
+        self.interrupted = False
 
     async def refresh_access_token(self, session):
         return True
@@ -60,12 +67,27 @@ class FakeClient:
 
     async def get_messages(self, session, group_id, **kwargs):
         self.timeline_reads.append(kwargs)
-        return [dict(m) for m in self.messages]
+        rows = [dict(m) for m in self.messages]
+        if kwargs.get("since_ts") is not None:
+            rows = [m for m in rows if m["published_at"] >= kwargs["since_ts"]]
+        elif kwargs.get("since_id") is not None:
+            rows = [m for m in rows if m["id"] >= kwargs["since_id"]]
+        return rows
+
+    async def get_member(self, session, member_id):
+        return {"id": member_id, "name": f"元メンバー{member_id}"}
 
     async def download_file(self, session, url, path, timestamp=None):
         self.downloaded.append(path.name)
+        if self.interrupted:
+            raise asyncio.CancelledError
+        if path.name in self.unavailable:
+            return False
         path.write_bytes(self.body)
         return True
+
+    def take_unavailable_reason(self, path):
+        return None  # a failure that may pass, never one that counts as gone
 
 
 async def back_up(out: Path, group: Group, client: FakeClient):
@@ -132,7 +154,7 @@ async def test_second_service_with_the_same_ids_leaves_the_first_alone(tmp_path)
     assert result is True
     assert files_in(out / HINATA) == first
     # The second service has its own history scan, messages and pictures.
-    assert other.timeline_reads == [{"since_id": None, "page_delay": 0}]
+    assert other.timeline_reads == [{"since_ts": None, "page_delay": 0}]
     assert other.downloaded == ["1.jpg", "2.jpg"]
     member_dir = "messages/79 別の部屋/7 別の人"
     second = files_in(out / SAKURA)
@@ -180,7 +202,7 @@ async def test_backup_made_by_0_1_1_is_kept_and_completed(tmp_path):
     result, _ = await back_up(out, Group.HINATAZAKA46, client)
 
     assert result is True
-    assert client.timeline_reads == [{"since_id": None, "page_delay": 0}]  # once
+    assert client.timeline_reads == [{"since_ts": None, "page_delay": 0}]  # once
     assert client.downloaded == ["2.jpg"]
     messages = read_json(member_dir / "messages.json")["messages"]
     assert sorted(m["id"] for m in messages) == [1, 2, 5]

@@ -68,7 +68,7 @@ def make_manager(client, *, scanned=True, media=0, failed=0, gone=0):
     manager = MagicMock()
     manager.client = client
     manager.history_scanned.return_value = scanned
-    manager.get_last_id.return_value = 500
+    manager.get_last_ts.return_value = "2026-01-02T00:00:00Z"
     manager.extra_room_members = AsyncMock(return_value=[])
     manager.room_archive_complete = AsyncMock(return_value=True)
     manager.given_up_media.return_value = [{"message_id": i} for i in range(gone)]
@@ -187,6 +187,19 @@ async def test_incomplete_scan_is_left_out(tmp_path):
     client = make_client()
     manager = make_manager(client, scanned=False)
     manager.room_archive_complete.side_effect = lambda group, messages: group["id"] != 1
+
+    result, logs = await run_messages(tmp_path, client, manager)
+
+    assert result is False
+    assert get_string("run_left_rooms").format("部屋いち 🌸") in events(logs)
+    assert done() not in events(logs)
+
+
+@pytest.mark.asyncio
+async def test_room_whose_scan_mark_was_not_saved_is_left_out(tmp_path):
+    client = make_client()
+    manager = make_manager(client, scanned=False)
+    manager.mark_history_scanned.side_effect = lambda gid: gid != 1
 
     result, logs = await run_messages(tmp_path, client, manager)
 

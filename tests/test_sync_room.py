@@ -12,6 +12,8 @@ from saka_cli.cli import SakaCLI
 pytestmark = pytest.mark.asyncio
 
 GID = 43
+CURSOR = "2026-01-02T00:00:00Z"
+WINDOW_START = "2026-01-01T23:55:00Z"  # five minutes earlier
 GROUP = {"id": GID, "name": "日向坂46 room"}
 MEMBER_79 = {"id": 79, "name": "member 79"}
 MESSAGES = [
@@ -22,11 +24,11 @@ MESSAGES = [
 EXTRAS = [{"id": 22, "name": "x"}, {"id": 0, "name": "日向坂46"}]
 
 
-def make_cli(*, scanned: bool, complete: bool = True, extras=None, last_id=None):
+def make_cli(*, scanned: bool, complete: bool = True, extras=None, last_ts=None):
     cli = SakaCLI(group=Group.HINATAZAKA46)
     manager = MagicMock()
     manager.history_scanned.return_value = scanned
-    manager.get_last_id.return_value = last_id
+    manager.get_last_ts.return_value = last_ts
     manager.room_archive_complete = AsyncMock(return_value=complete)
     manager.extra_room_members = AsyncMock(
         return_value=EXTRAS if extras is None else extras
@@ -52,12 +54,12 @@ async def run_room(cli, pbar=None):
 
 
 async def test_unscanned_room_rescans_all_authors_and_marks_scanned():
-    cli, manager = make_cli(scanned=False, last_id=500)
+    cli, manager = make_cli(scanned=False, last_ts=CURSOR)
 
     pbar = await run_room(cli)
 
     manager.client.get_messages.assert_awaited_once_with(
-        "session", GID, since_id=None, page_delay=0
+        "session", GID, since_ts=None, page_delay=0
     )
     manager.extra_room_members.assert_awaited_once_with(
         "session", GROUP, [MEMBER_79], MESSAGES, {79: MEMBER_79}
@@ -82,11 +84,13 @@ async def test_incomplete_archive_does_not_mark_scanned():
 
 
 async def test_scanned_room_uses_cursor_and_default_page_delay():
-    cli, manager = make_cli(scanned=True, extras=[], last_id=500)
+    cli, manager = make_cli(scanned=True, extras=[], last_ts=CURSOR)
 
     await run_room(cli)
 
-    manager.client.get_messages.assert_awaited_once_with("session", GID, since_id=500)
+    manager.client.get_messages.assert_awaited_once_with(
+        "session", GID, since_ts=WINDOW_START
+    )
     assert len(manager.sync_member.await_args_list) == 1
     assert manager.sync_member.await_args.kwargs["ignore_cursor"] is False
     manager.room_archive_complete.assert_not_awaited()
@@ -116,7 +120,7 @@ async def test_extra_members_api_error_is_not_fatal_while_scanning():
 async def test_extra_members_error_on_scanned_room_fails_before_any_sync():
     """Syncing only the listed members would advance their cursors past the
     extras' messages, which an incremental fetch never returns again."""
-    cli, manager = make_cli(scanned=True, last_id=500)
+    cli, manager = make_cli(scanned=True, last_ts=CURSOR)
     manager.extra_room_members.side_effect = RateLimitedError("slow down")
 
     with pytest.raises(RateLimitedError):
@@ -239,7 +243,7 @@ async def test_extras_failure_logs_scanned_and_action():
     assert failed["action"] == "continue"
     assert failed["group_id"] == GID
 
-    cli, manager = make_cli(scanned=True, last_id=500)
+    cli, manager = make_cli(scanned=True, last_ts=CURSOR)
     manager.extra_room_members.side_effect = ApiError("boom", 500)
     with capture_logs() as logs, pytest.raises(ApiError):
         await run_room(cli)
@@ -262,7 +266,7 @@ TASKS_TWO_ROOMS = [
 
 def make_two_room_cli(*, fail_gid, error):
     """Both rooms are already scanned; get_messages fails for ``fail_gid``."""
-    cli, manager = make_cli(scanned=True, extras=[], last_id=500)
+    cli, manager = make_cli(scanned=True, extras=[], last_ts=CURSOR)
     finished = []
 
     async def get_messages(session, gid, **kwargs):
@@ -310,7 +314,7 @@ async def test_auth_error_is_raised_after_all_rooms_finish():
 
 
 async def test_all_rooms_failing_raises_first_error():
-    cli, manager = make_cli(scanned=True, extras=[], last_id=500)
+    cli, manager = make_cli(scanned=True, extras=[], last_ts=CURSOR)
     manager.client.get_messages = AsyncMock(side_effect=ApiError("down", 500))
 
     with capture_logs() as logs, pytest.raises(ApiError):
@@ -321,7 +325,7 @@ async def test_all_rooms_failing_raises_first_error():
 
 
 async def test_all_rooms_failing_logs_no_partial_summary():
-    cli, manager = make_cli(scanned=True, extras=[], last_id=500)
+    cli, manager = make_cli(scanned=True, extras=[], last_ts=CURSOR)
     manager.client.get_messages = AsyncMock(side_effect=ApiError("down", 500))
 
     with capture_logs() as logs, pytest.raises(ApiError):
@@ -331,14 +335,14 @@ async def test_all_rooms_failing_logs_no_partial_summary():
 
 
 async def test_incremental_room_logs_sync_finished():
-    cli, manager = make_cli(scanned=True, extras=EXTRAS[:1], last_id=500)
+    cli, manager = make_cli(scanned=True, extras=EXTRAS[:1], last_ts=CURSOR)
 
     with capture_logs() as logs:
         await run_room(cli)
 
     done = events_by_name(logs)["room_sync_finished"]
     assert done["group_id"] == GID
-    assert done["since_id"] == 500
+    assert done["since_ts"] == WINDOW_START
     assert done["fetched"] == len(MESSAGES)
     assert done["members"] == 2
     assert done["extras"] == 1
@@ -387,7 +391,7 @@ def make_rooms_cli(*, scanned_gids, fail_gid=None, error=None, delay=0.0):
 
     ``get_messages`` raises ``error`` for ``fail_gid``.
     """
-    cli, manager = make_cli(scanned=True, extras=[], last_id=500)
+    cli, manager = make_cli(scanned=True, extras=[], last_ts=CURSOR)
     manager.history_scanned.side_effect = lambda gid: gid in scanned_gids
     manager.client.timeline_min_interval = 0.0
     calls = []
@@ -417,7 +421,7 @@ async def test_pacing_set_for_scan_run_and_reset_afterwards():
     assert pacing["scan_rooms"] == 1
     assert pacing["interval"] == 3.0
     scan_call = next(kw for gid, kw in calls if gid == 1)
-    assert scan_call == {"since_id": None, "page_delay": 0}
+    assert scan_call == {"since_ts": None, "page_delay": 0}
 
 
 async def test_pacing_reset_when_the_sync_raises():

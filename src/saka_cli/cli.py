@@ -9,7 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 from tqdm import tqdm
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import locale
 from pysaka import (
     Client,
@@ -24,6 +24,9 @@ from pysaka import (
     RateLimitedError,
 )
 from pysaka.blog import BlogListError, SkippedPost
+from pysaka.net_policy import as_int_id
+from pysaka.roster import author_id
+from pysaka.utils import CANCELED_STATES, media_file_is_present, normalize_message
 
 from saka_cli.logging_setup import setup_logging
 from saka_cli.strings import get_string, set_language, get_language
@@ -35,6 +38,10 @@ logger = structlog.get_logger()
 # Minimum seconds between two timeline request starts while a run contains a
 # history scan (20/min, the level the live app has run at without any 429).
 SCAN_TIMELINE_INTERVAL = 3.0
+
+# A room is read from this many seconds before its oldest cursor, for messages that
+# become visible a little after a newer one was already fetched.
+SYNC_OVERLAP_SECONDS = 300
 
 
 def detect_system_language():
@@ -805,15 +812,27 @@ class SakaCLI:
             )
 
     @staticmethod
-    def _log_left_out(rooms=(), blogs=(), posts=0, failed_files=0, unsaved=0) -> bool:
+    def _log_left_out(
+        rooms=(), blogs=(), posts=0, failed_files=0, unsaved=0, unread_state=None
+    ) -> bool:
         """Print the closing summary of what this run left out.
+
+        Args:
+            rooms: Names of the rooms not fully backed up.
+            blogs: Names of the members whose blog was not read in full.
+            posts: Number of blog posts that could not be read.
+            failed_files: Number of files not downloaded.
+            unsaved: Number of blog posts that could not be saved.
+            unread_state: Path of a sync state file that could not be read.
 
         Returns:
             True when something was left out (and printed), False otherwise.
         """
-        if not (rooms or blogs or posts or failed_files or unsaved):
+        if not (rooms or blogs or posts or failed_files or unsaved or unread_state):
             return False
         logger.warning(get_string("run_done_partial"))
+        if unread_state:
+            logger.warning(get_string("run_left_state_unread").format(unread_state))
         if rooms:
             logger.warning(get_string("run_left_rooms").format(", ".join(rooms)))
         if blogs:
@@ -1017,6 +1036,119 @@ h1 {{ margin-bottom: 0.5em; }}
         display_name = GROUP_CONFIG[self.group].get("display_name", self.group.value)
         return self.output_dir / display_name
 
+    @staticmethod
+    def _held_back_cursors(manager, gid: int, listed: set) -> dict[int, str]:
+        """Cursors held back for this room's authors outside its member list.
+
+        The SDK keeps an author's cursor at or before a message whose file is
+        still missing. For an author the room no longer lists, the listed
+        members' cursors do not cover that message, so hers has to widen the
+        window. A cursor is held back when it is older than her newest saved
+        message, or when a file from it onwards is missing and was not given
+        up. Any other cursor is left out, or the room would always be read from
+        the last day of its longest-gone author. An unreadable
+        ``messages.json`` counts as held back: reading her newest message
+        again makes the SDK rebuild the file.
+
+        Blocking (reads one ``messages.json`` per such author).
+
+        Args:
+            manager: The ``SyncManager`` that holds the sync state.
+            gid: Room (group) id.
+            listed: Ids of the members whose cursors are used anyway.
+
+        Returns:
+            Member id to cursor.
+        """
+
+        def is_held(file: Path, mid: int, cursor: str) -> bool:
+            with open(file, encoding="utf-8") as f:
+                rows = json.load(f)["messages"]
+            if any((r.get("timestamp") or "") > cursor for r in rows):
+                return True
+            missing = {
+                r["id"]
+                for r in rows
+                if (r.get("timestamp") or "") >= cursor
+                and r.get("media_file")
+                and r.get("state") not in CANCELED_STATES  # withdrawn: no file
+                and not media_file_is_present(manager.output_dir / r["media_file"])
+            }
+            if missing:
+                missing -= {
+                    g["message_id"]
+                    for g in manager.given_up_media()
+                    if g["group_id"] == gid and g["member_id"] == mid
+                }
+            return bool(missing)
+
+        held: dict[int, str] = {}
+        prefix = f"{gid}_"
+        for key in list(manager.sync_state):
+            mid = as_int_id(key[len(prefix) :]) if key.startswith(prefix) else None
+            if mid is None or mid in listed:
+                continue
+            cursor = manager.get_last_ts(gid, mid)
+            if cursor is None:
+                continue
+            for folder in (manager.output_dir / "messages").glob(f"{gid} */{mid} *"):
+                try:
+                    if is_held(folder / "messages.json", mid, cursor):
+                        held[mid] = cursor
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                    logger.warning(
+                        "room_author_file_unreadable",
+                        group_id=gid,
+                        member_id=mid,
+                        error_type=type(e).__name__,
+                    )
+                    held[mid] = cursor
+        return held
+
+    @staticmethod
+    def _window_start(cursors: list) -> Optional[str]:
+        """``since_ts`` for a room: its oldest cursor minus ``SYNC_OVERLAP_SECONDS``.
+
+        None (read in full) when a member has no cursor, or when the oldest
+        cursor is not an ISO time (the SDK stores ``""`` when a message that
+        failed had no time).
+        """
+        if any(c is None for c in cursors):
+            return None
+        try:
+            oldest = datetime.fromisoformat(min(cursors).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            return None
+        start = oldest - timedelta(seconds=SYNC_OVERLAP_SECONDS)
+        return start.isoformat().replace("+00:00", "Z")
+
+    @staticmethod
+    def _has_rows_to_save(
+        messages: list, member_id: int, cursor: Optional[str]
+    ) -> bool:
+        """Whether ``sync_member`` should have stored a row of ``member_id``.
+
+        Tells its two meanings of 0 apart: no row of hers in this window, and
+        rows that could not be saved (a failed write or folder rename does not
+        raise). Counts what the SDK stores: her rows at or after ``cursor``
+        (None: all) with a usable id, except empty system entries.
+        """
+        return any(
+            author_id(m) == member_id
+            and (cursor is None or (m.get("published_at") or "") >= cursor)
+            and as_int_id(m.get("id")) is not None
+            and bool(
+                m.get("text")
+                or m.get("file")
+                or m.get("thumbnail")
+                or m.get("state") in CANCELED_STATES
+                or normalize_message(m)["type"] != "text"
+            )
+            for m in messages
+        )
+
     async def _sync_room(
         self,
         session,
@@ -1039,9 +1171,10 @@ h1 {{ margin-bottom: 0.5em; }}
             rate_limited: Per-run flag shared by all rooms; a private one when
                 omitted. Once set, rooms that have not started their timeline
                 fetch are deferred.
-            partial: Receives ``gid`` when a scanned room is synced but not
-                complete: without its extra authors (``extra_room_members``
-                failed), or ``room_archive_complete`` is false.
+            partial: Receives ``gid`` when the room is synced but not complete:
+                a member's messages could not be saved, or a scan ran without its
+                extra authors (``extra_room_members`` failed), was incomplete
+                (``room_archive_complete``) or could not be marked as done.
 
         Returns:
             True when the room was deferred (nothing fetched or synced, no
@@ -1091,10 +1224,12 @@ h1 {{ margin-bottom: 0.5em; }}
         """Phase 2 for one room: fetch its timeline once, then sync every author.
 
         A room whose history has not been scanned yet (``history_scanned``) is
-        read from the start (``since_id=None``, ``page_delay=0``: pacing comes
+        read from the start (``since_ts=None``, ``page_delay=0``: pacing comes
         from ``Client.timeline_min_interval``, set by ``_sync_rooms``) under
         ``scan_sem``, and each member is synced with ``ignore_cursor=True``.
-        Other rooms are read incrementally from the oldest member cursor.
+        Other rooms are read from ``_window_start`` of the listed members'
+        ``get_last_ts`` and of ``_held_back_cursors``: from the oldest one, or in
+        full when a listed member has none.
 
         If ``rate_limited`` is set before the timeline fetch starts (checked
         again after acquiring ``scan_sem``), the room is deferred: it logs
@@ -1105,6 +1240,8 @@ h1 {{ margin-bottom: 0.5em; }}
         rooms, member 0 for posts without ``member_id``) come from
         ``extra_room_members`` and are synced after the listed members. The
         room is marked scanned only once ``room_archive_complete`` is true.
+        Members whose rows could not be saved are logged
+        (``member_messages_not_saved``) and the other members go on.
 
         Args:
             session: The shared aiohttp session.
@@ -1134,7 +1271,7 @@ h1 {{ margin-bottom: 0.5em; }}
 
         scan = not manager.history_scanned(gid)
         queued_at = time.monotonic()
-        min_since_id = None
+        since_ts = None
         waited_s = 0.0
         started = queued_at
 
@@ -1158,16 +1295,34 @@ h1 {{ margin-bottom: 0.5em; }}
                 started = time.monotonic()
                 waited_s = started - queued_at
                 all_messages = await manager.client.get_messages(
-                    session, gid, since_id=None, page_delay=0
+                    session, gid, since_ts=None, page_delay=0
                 )
         else:
-            # Find minimum last_id across all members in this group
-            since_ids = [
-                manager.get_last_id(gid, t["member"]["id"]) for t in group_tasks
-            ]
-            min_since_id = None if any(s is None for s in since_ids) else min(since_ids)
+            cursors = [manager.get_last_ts(gid, t["member"]["id"]) for t in group_tasks]
+            if None not in cursors:
+                held = await asyncio.to_thread(
+                    self._held_back_cursors,
+                    manager,
+                    gid,
+                    {t["member"]["id"] for t in group_tasks},
+                )
+                if held:
+                    logger.info(
+                        "room_unlisted_cursors_held",
+                        group_id=gid,
+                        member_ids=sorted(held),
+                    )
+                cursors.extend(held.values())
+            since_ts = self._window_start(cursors)
+            if since_ts is None:
+                logger.info(
+                    "room_read_in_full",
+                    group_id=gid,
+                    members=len(group_tasks),
+                    without_cursor=cursors.count(None),
+                )
             all_messages = await manager.client.get_messages(
-                session, gid, since_id=min_since_id
+                session, gid, since_ts=since_ts
             )
 
         group = group_tasks[0]["group"]
@@ -1215,7 +1370,9 @@ h1 {{ margin-bottom: 0.5em; }}
             async def on_progress(date_str, count, name=member["name"]):
                 pbar.set_postfix_str(f"Latest: {name} ({count})")
 
-            await manager.sync_member(
+            # Read first: sync_member moves it.
+            cursor = None if scan else manager.get_last_ts(gid, member["id"])
+            count = await manager.sync_member(
                 session,
                 group,
                 member,
@@ -1224,13 +1381,21 @@ h1 {{ margin-bottom: 0.5em; }}
                 prefetched_messages=all_messages,
                 ignore_cursor=scan,
             )
+            if count == 0 and self._has_rows_to_save(
+                all_messages, member["id"], cursor
+            ):
+                logger.warning(
+                    "member_messages_not_saved", group_id=gid, member_id=member["id"]
+                )
+                if partial is not None:
+                    partial.append(gid)
             pbar.update(1)
 
         if not scan:
             logger.info(
                 "room_sync_finished",
                 group_id=gid,
-                since_id=min_since_id,
+                since_ts=since_ts,
                 fetched=len(all_messages),
                 members=len(api_members) + len(extra),
                 extras=len(extra),
@@ -1242,6 +1407,8 @@ h1 {{ margin-bottom: 0.5em; }}
             if saved is False:
                 logger.warning("room_scan_mark_failed", group_id=gid)
                 marked = False
+                if partial is not None:
+                    partial.append(gid)
         else:
             logger.warning("room_scan_incomplete", group_id=gid)
             if partial is not None:
@@ -1280,8 +1447,8 @@ h1 {{ margin-bottom: 0.5em; }}
             media_queue: Collects media downloads for Phase 3.
 
         Returns:
-            Sorted ids of the rooms not fully synced: failed, deferred, or
-            scanned but incomplete.
+            Sorted ids of the rooms not fully synced: failed, deferred, or synced
+            but incomplete (see ``partial`` of ``_sync_room``).
 
         Raises:
             AuthError: A room hit an auth error (raised after all rooms end).
@@ -1510,6 +1677,10 @@ h1 {{ margin-bottom: 0.5em; }}
                 # Initialize SyncManager
                 service_dir = self._service_dir()
                 self.manager = SyncManager(self.client, service_dir)
+                state_file = service_dir.absolute() / "sync_state.json"
+                state_problem = self.manager.sync_state_problem
+                if state_problem in ("unreadable", "corrupt"):
+                    logger.warning("sync_state_not_loaded", problem=state_problem)
 
                 # 2. Discovery
                 target_groups = []
@@ -1622,15 +1793,16 @@ h1 {{ margin-bottom: 0.5em; }}
                 complete = not self._log_left_out(
                     rooms=[names[gid] for gid in sorted(left)],
                     failed_files=failed_files,
+                    unread_state=state_file if state_problem == "unreadable" else None,
                 )
                 if complete:
                     logger.info(get_string("run_done").strip())
                 if gone:
                     logger.info(
-                        get_string("run_files_given_up").format(
-                            len(gone), service_dir.absolute() / "sync_state.json"
-                        )
+                        get_string("run_files_given_up").format(len(gone), state_file)
                     )
+                if state_problem == "corrupt":
+                    logger.info(get_string("run_state_restarted").format(state_file))
                 logger.info(get_string("run_output").format(self.output_dir.absolute()))
                 return complete
 
