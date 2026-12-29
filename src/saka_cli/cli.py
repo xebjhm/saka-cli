@@ -813,7 +813,15 @@ class SakaCLI:
 
     @staticmethod
     def _log_left_out(
-        rooms=(), blogs=(), posts=0, failed_files=0, unsaved=0, unread_state=None
+        rooms=(),
+        blogs=(),
+        posts=0,
+        failed_files=0,
+        unsaved=0,
+        unread_state=None,
+        closed=(),
+        not_found=(),
+        members_not_found=(),
     ) -> bool:
         """Print the closing summary of what this run left out.
 
@@ -824,17 +832,44 @@ class SakaCLI:
             failed_files: Number of files not downloaded.
             unsaved: Number of blog posts that could not be saved.
             unread_state: Path of a sync state file that could not be read.
+            closed: Names of the rooms asked for that the service has closed.
+            not_found: Ids of the rooms asked for that the account does not have.
+            members_not_found: Ids of the members asked for that no room lists.
 
         Returns:
             True when something was left out (and printed), False otherwise.
         """
-        if not (rooms or blogs or posts or failed_files or unsaved or unread_state):
+        if not (
+            rooms
+            or blogs
+            or posts
+            or failed_files
+            or unsaved
+            or unread_state
+            or closed
+            or not_found
+            or members_not_found
+        ):
             return False
         logger.warning(get_string("run_done_partial"))
         if unread_state:
             logger.warning(get_string("run_left_state_unread").format(unread_state))
         if rooms:
             logger.warning(get_string("run_left_rooms").format(", ".join(rooms)))
+        if closed:
+            logger.warning(
+                get_string("run_left_rooms_closed").format(", ".join(closed))
+            )
+        if not_found:
+            logger.warning(
+                get_string("run_left_rooms_not_found").format(", ".join(not_found))
+            )
+        if members_not_found:
+            logger.warning(
+                get_string("run_left_members_not_found").format(
+                    ", ".join(members_not_found)
+                )
+            )
         if blogs:
             logger.warning(get_string("run_left_blogs").format(", ".join(blogs)))
         if posts:
@@ -1149,6 +1184,62 @@ h1 {{ margin-bottom: 0.5em; }}
             for m in messages
         )
 
+    def _reads_whole_history(
+        self, gid: int, group_tasks: list, named_only: bool
+    ) -> bool:
+        """Whether a run reads the room from its start, paced and one at a time.
+
+        True for a room not scanned yet. With ``named_only`` it is True when one
+        of the members in ``group_tasks`` has no cursor, scanned or not.
+        """
+        manager = self.manager
+        if manager is None:
+            raise RuntimeError("SyncManager is not initialised")
+        if not named_only:
+            return not manager.history_scanned(gid)
+        return any(
+            manager.get_last_ts(gid, t["member"]["id"]) is None for t in group_tasks
+        )
+
+    def _note_unlisted_rows(self, gid: int, listed: set, messages: list) -> None:
+        """Have the next full run scan a room whose other authors wrote something new.
+
+        Syncing only some members moves their cursors past messages of authors
+        the room does not list. No cursor stands for those messages, so a later
+        run would not read them: the room's scan mark is dropped before any
+        cursor moves. Listed members need nothing, their own cursors stay.
+
+        Args:
+            gid: Room (group) id.
+            listed: Ids of all members the room lists.
+            messages: The timeline read in this run.
+        """
+        manager = self.manager
+        if manager is None or not manager.history_scanned(gid):
+            return
+        authors = []
+        for aid in {author_id(m) for m in messages} - listed:
+            cursor = manager.get_last_ts(gid, aid)
+            newer = [
+                m
+                for m in messages
+                if cursor is None or (m.get("published_at") or "") > cursor
+            ]
+            if self._has_rows_to_save(newer, aid, None):
+                authors.append(aid)
+        if not authors:
+            return
+        key = f"room_{gid}"  # where the SDK keeps history_scanned_at
+        entry = dict(manager.sync_state.get(key) or {})
+        entry.pop("history_scanned_at", None)
+        manager.sync_state[key] = entry
+        logger.info(
+            "room_scan_needed_again",
+            group_id=gid,
+            member_ids=sorted(authors),
+            saved=manager.save_sync_state(),
+        )
+
     async def _sync_room(
         self,
         session,
@@ -1160,6 +1251,7 @@ h1 {{ margin-bottom: 0.5em; }}
         pbar,
         rate_limited: Optional[asyncio.Event] = None,
         partial: Optional[list] = None,
+        named_only: bool = False,
     ) -> bool:
         """Phase 2 for one room, with the run's 429 circuit breaker.
 
@@ -1175,6 +1267,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 a member's messages could not be saved, or a scan ran without its
                 extra authors (``extra_room_members`` failed), was incomplete
                 (``room_archive_complete``) or could not be marked as done.
+            named_only: See ``_sync_room_body``.
 
         Returns:
             True when the room was deferred (nothing fetched or synced, no
@@ -1193,6 +1286,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 pbar,
                 rate_limited,
                 partial,
+                named_only,
             )
         except RateLimitedError as e:
             self._trip_rate_limit(rate_limited, gid, e)
@@ -1220,6 +1314,7 @@ h1 {{ margin-bottom: 0.5em; }}
         pbar,
         rate_limited: asyncio.Event,
         partial: Optional[list] = None,
+        named_only: bool = False,
     ) -> bool:
         """Phase 2 for one room: fetch its timeline once, then sync every author.
 
@@ -1253,6 +1348,10 @@ h1 {{ margin-bottom: 0.5em; }}
             pbar: Progress bar; its total grows by the number of extra authors.
             rate_limited: Per-run 429 flag, see ``_sync_room``.
             partial: See ``_sync_room``.
+            named_only: Sync only the members in ``group_tasks`` (``-m``): no other
+                author is added, the room is never marked scanned, and it is read
+                from these members' cursors, or in full under ``scan_sem`` when one
+                has none.
 
         Returns:
             True when the room was deferred, False when it was synced.
@@ -1269,7 +1368,7 @@ h1 {{ margin-bottom: 0.5em; }}
         if manager is None:
             raise RuntimeError("SyncManager is not initialised")
 
-        scan = not manager.history_scanned(gid)
+        scan = not named_only and not manager.history_scanned(gid)
         queued_at = time.monotonic()
         since_ts = None
         waited_s = 0.0
@@ -1286,8 +1385,10 @@ h1 {{ margin-bottom: 0.5em; }}
 
         if rate_limited.is_set():
             return deferred()
-        if scan:
-            logger.info("room_scan_started", group_id=gid)
+        if self._reads_whole_history(gid, group_tasks, named_only):
+            logger.info(
+                "room_scan_started" if scan else "room_read_in_full", group_id=gid
+            )
             async with scan_sem:
                 if rate_limited.is_set():  # tripped while queued behind a scan
                     return deferred()
@@ -1299,7 +1400,7 @@ h1 {{ margin-bottom: 0.5em; }}
                 )
         else:
             cursors = [manager.get_last_ts(gid, t["member"]["id"]) for t in group_tasks]
-            if None not in cursors:
+            if None not in cursors and not named_only:
                 held = await asyncio.to_thread(
                     self._held_back_cursors,
                     manager,
@@ -1328,8 +1429,13 @@ h1 {{ margin-bottom: 0.5em; }}
         group = group_tasks[0]["group"]
         api_members = [t["member"] for t in group_tasks]
         try:
-            extra = await manager.extra_room_members(
-                session, group, api_members, all_messages, name_hints
+            # Without named_only, everyone who wrote in the room is synced.
+            extra = (
+                []
+                if named_only
+                else await manager.extra_room_members(
+                    session, group, api_members, all_messages, name_hints
+                )
             )
         except AuthError:
             raise
@@ -1363,6 +1469,9 @@ h1 {{ margin-bottom: 0.5em; }}
             )
             pbar.total += len(extra)
             pbar.refresh()
+
+        if named_only:
+            self._note_unlisted_rows(gid, group_tasks[0]["listed"], all_messages)
 
         # Process each member using pre-fetched data
         for member in api_members + extra:
@@ -1424,7 +1533,9 @@ h1 {{ margin-bottom: 0.5em; }}
         )
         return False
 
-    async def _sync_rooms(self, session, tasks: list, media_queue: list) -> list:
+    async def _sync_rooms(
+        self, session, tasks: list, media_queue: list, named_only: bool = False
+    ) -> list:
         """Phase 2 for every room, at most 5 rooms at a time.
 
         Every room runs to the end even when another fails, so no writer is
@@ -1432,19 +1543,22 @@ h1 {{ margin-bottom: 0.5em; }}
         (``room_sync_failed``: group id and error type only) and skipped; the
         other rooms' results are kept for Phase 3.
 
-        While any room still needs its history scanned, the client paces
-        timeline requests (``timeline_min_interval = SCAN_TIMELINE_INTERVAL``,
-        logged as ``sync_timeline_pacing``) and resets it to 0.0 however the
-        run ends. A ``RateLimitedError`` (HTTP 429) in any room trips a
-        per-run circuit breaker: rooms that have not started their timeline
-        fetch are deferred (``room_sync_deferred``), keep their cursors and
-        scan state, and are retried by the next run. ``sync_rate_limit_summary``
-        lists them at the end.
+        While any room has its whole history read (``_reads_whole_history``), the
+        client paces timeline requests (``timeline_min_interval =
+        SCAN_TIMELINE_INTERVAL``, logged as ``sync_timeline_pacing``) and resets
+        it to 0.0 however the run ends. A ``RateLimitedError`` (HTTP 429) in any
+        room trips a per-run circuit breaker: rooms that have not started their
+        timeline fetch are deferred (``room_sync_deferred``), keep their cursors
+        and scan state, and are retried by the next run.
+        ``sync_rate_limit_summary`` lists them at the end.
 
         Args:
             session: The shared aiohttp session.
-            tasks: ``{"group", "member"}`` tasks, one per listed member.
+            tasks: ``{"group", "member", "listed"}`` tasks, one per member to sync;
+                ``listed`` holds the ids of all members the room lists (needed
+                with ``named_only``).
             media_queue: Collects media downloads for Phase 3.
+            named_only: Sync only the members in ``tasks``, see ``_sync_room_body``.
 
         Returns:
             Sorted ids of the rooms not fully synced: failed, deferred, or synced
@@ -1489,11 +1603,14 @@ h1 {{ margin-bottom: 0.5em; }}
                     pbar,
                     rate_limited,
                     partial_gids,
+                    named_only,
                 ):
                     deferred_gids.append(gid)
 
         scan_rooms = sum(
-            1 for gid in tasks_by_group if not manager.history_scanned(gid)
+            1
+            for gid, gt in tasks_by_group.items()
+            if self._reads_whole_history(gid, gt, named_only)
         )
         paced = scan_rooms > 0
         try:
@@ -1558,7 +1675,9 @@ h1 {{ margin-bottom: 0.5em; }}
 
         Returns:
             False when the backup could not start, failed or left something
-            out; True when it is complete; None when there were no groups.
+            out, or when no room or member matches ``group_ids`` and
+            ``member_ids``; True when it is complete; None when neither was given
+            and there are no rooms to back up.
         """
         if mode == "blog":
             return await self.run_blog_backup(
@@ -1688,21 +1807,37 @@ h1 {{ margin-bottom: 0.5em; }}
                 all_groups = await self.client.get_groups(
                     session, include_inactive=True
                 )
+                asked = bool(group_ids or member_ids)
+                unknown_ids: list[int] = []  # asked for, but not in the account
                 if group_ids:
                     # Find specified groups from fetched list to get proper names
                     target_groups = [g for g in all_groups if g["id"] in group_ids]
-                    # Fallback for groups not in subscription list
+                    # Without a name, a room folder could be renamed to its id.
                     found_ids = {g["id"] for g in target_groups}
-                    for gid in group_ids:
-                        if gid not in found_ids:
-                            target_groups.append({"id": gid, "name": str(gid)})
+                    unknown_ids = sorted(set(group_ids) - found_ids)
+                    if unknown_ids:
+                        logger.warning(
+                            "requested_rooms_not_found", group_ids=unknown_ids
+                        )
                 else:
                     # Use normal filtering for "scan all" mode
                     target_groups = await self.client.get_groups(
                         session, include_inactive=include_offline
                     )
 
-                if not target_groups:
+                # The service answers 404 for a closed room's members and timeline.
+                closed = [g for g in target_groups if g.get("state") == "closed"]
+                if closed:
+                    logger.info(
+                        "closed_rooms_skipped",
+                        group_ids=sorted(g["id"] for g in closed),
+                        asked_for=bool(group_ids),
+                    )
+                    target_groups = [g for g in target_groups if g not in closed]
+                # Left out of the backup only when they were asked for by id.
+                closed_rooms = closed if group_ids else []
+
+                if not target_groups and not asked:
                     logger.warning(get_string("run_no_groups"))
                     return
 
@@ -1730,7 +1865,11 @@ h1 {{ margin-bottom: 0.5em; }}
                 group_results = await asyncio.gather(
                     *[fetch_group_members(g) for g in target_groups]
                 )
-                if len(refused_rooms) == len(target_groups):
+                if (
+                    refused_rooms
+                    and len(refused_rooms) == len(target_groups)
+                    and not (closed_rooms or unknown_ids)
+                ):
                     raise next(iter(refused_rooms.values()))  # nothing to back up
 
                 target_str_ids = (
@@ -1739,10 +1878,27 @@ h1 {{ margin-bottom: 0.5em; }}
                 for group, members in group_results:
                     if not members:
                         continue
+                    listed = {m["id"] for m in members}
                     if target_str_ids:
                         members = [m for m in members if str(m["id"]) in target_str_ids]
                     for m in members:
-                        tasks.append({"group": group, "member": m})
+                        tasks.append({"group": group, "member": m, "listed": listed})
+
+                unknown_members: list[str] = []  # asked for, but in no room read
+                if target_str_ids:
+                    unmatched = target_str_ids - {str(t["member"]["id"]) for t in tasks}
+                    if unmatched:
+                        logger.warning(
+                            "requested_members_not_found", member_ids=sorted(unmatched)
+                        )
+                        # She may be in a closed or refused room asked for, which
+                        # the closing lines name instead.
+                        if not (closed_rooms or refused_rooms):
+                            unknown_members = sorted(unmatched, key=int)
+                # With a closed or refused room the closing lines say why.
+                if asked and not tasks and not (closed_rooms or refused_rooms):
+                    logger.error(get_string("run_nothing_matched"))
+                    return False
 
                 logger.info(
                     get_string("run_found_timelines").format(len(tasks)).strip()
@@ -1756,7 +1912,9 @@ h1 {{ margin-bottom: 0.5em; }}
                 logger.info(get_string("run_phase_2"))
                 media_queue = []
 
-                left_gids = await self._sync_rooms(session, tasks, media_queue)
+                left_gids = await self._sync_rooms(
+                    session, tasks, media_queue, named_only=bool(member_ids)
+                )
 
                 # Phase 3: Media
                 failed_files = 0
@@ -1792,6 +1950,9 @@ h1 {{ margin-bottom: 0.5em; }}
                 left = {*refused_rooms, *left_gids}
                 complete = not self._log_left_out(
                     rooms=[names[gid] for gid in sorted(left)],
+                    closed=[g.get("name") or str(g["id"]) for g in closed_rooms],
+                    not_found=[str(gid) for gid in unknown_ids],
+                    members_not_found=unknown_members,
                     failed_files=failed_files,
                     unread_state=state_file if state_problem == "unreadable" else None,
                 )

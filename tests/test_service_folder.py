@@ -90,7 +90,7 @@ class FakeClient:
         return None  # a failure that may pass, never one that counts as gone
 
 
-async def back_up(out: Path, group: Group, client: FakeClient):
+async def back_up(out: Path, group: Group, client: FakeClient, **asked):
     cli = SakaCLI(output_dir=str(out), group=group)
     with (
         patch("pysaka.credentials.TokenManager") as tokens,
@@ -99,7 +99,7 @@ async def back_up(out: Path, group: Group, client: FakeClient):
         capture_logs() as logs,
     ):
         tokens.return_value.load_session.return_value = SESSION
-        result = await cli.run()
+        result = await cli.run(**asked)
     return result, [entry["event"] for entry in logs]
 
 
