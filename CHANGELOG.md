@@ -86,8 +86,8 @@ are coming from 0.1.1 (`pyhako-cli`), read the first five entries below, or
   save fails or the run is stopped half-way.** The next run goes back far
   enough to save them. The same holds for a member passed over by `-m` who
   leaves the room before the next full run.
-- **A message that appears later than a newer one of the same member is
-  saved.** Before, later runs passed over it for good.
+- **A message that appears a few minutes late, after a newer one of the
+  same member, is saved.** Before, later runs passed over it for good.
 - **An ID that matches nothing is said on screen.** A value of `-g` or `-m`
   that is not a number gives a short usage message instead of an error trace,
   and an ID that matches no room, member or blog is named in the closing

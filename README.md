@@ -33,8 +33,8 @@ The following are excerpts from the official Terms of Service. Please refer to t
 - **Three services**: Nogizaka46, Sakurazaka46 and Hinatazaka46.
 - **Message backup**: messages, pictures, videos and voice clips of the members you subscribe to.
 - **Blog backup**: the official member blogs (HTML and pictures) of all three groups.
-- **Picks up where it stopped**: a later run does not start over, and asks again for a file that could not be
-  saved before.
+- **Picks up where it stopped**: a later message backup does not start over, and asks again for a file that
+  could not be saved before.
 - **Tells you what is missing**: the closing lines list what a run left out, and the exit code says the same.
 - **Sign-in kept in the system keyring**, shared with SakaDesk on the same computer.
 - **Five languages**: English, Japanese, Traditional Chinese, Simplified Chinese and Cantonese.
