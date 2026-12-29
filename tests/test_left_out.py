@@ -5,6 +5,7 @@ scraper are fakes, and conftest.py isolates the home folder and the keyring.
 """
 
 import asyncio
+import errno
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,7 +20,7 @@ from pysaka import (
 from pysaka.blog import BlogEntry, BlogListError, SkippedPost
 from structlog.testing import capture_logs
 
-from saka_cli.cli import SakaCLI, main
+from saka_cli.cli import SakaCLI, SettingsError, main
 from saka_cli.strings import get_language, get_string, set_language
 
 ROOMS = [{"id": 1, "name": "部屋いち 🌸"}, {"id": 2, "name": "部屋に"}]
@@ -136,9 +137,36 @@ async def test_every_room_refused_fails_the_run_in_one_line(tmp_path):
     result, logs = await run_messages(tmp_path, client, manager)
 
     assert result is False
-    assert get_string("run_error").format(REFUSED) in events(logs)
+    assert get_string("run_error").format("ApiError (403)") in events(logs)
     assert done() not in events(logs)
     manager.sync_member.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_error_is_shown_without_its_text(tmp_path):
+    client = make_client()
+    client.get_groups.side_effect = OSError(errno.ENOSPC, "秘密の詳細")
+
+    result, logs = await run_messages(tmp_path, client, make_manager(client))
+
+    assert result is False
+    line = get_string("run_error").format("OSError (ENOSPC)")
+    (entry,) = [e for e in logs if e["event"] == line]
+    assert (entry["error_type"], entry["reason"]) == ("OSError", "ENOSPC")
+    assert "秘密" not in str(logs)
+
+
+@pytest.mark.asyncio
+async def test_settings_error_in_the_middle_of_a_run_keeps_its_line(tmp_path):
+    """``main`` shows its text, which names the file and what to do."""
+    client = make_client()
+    damaged = SettingsError("damaged", tmp_path / "config_hinatazaka46.json")
+
+    with (
+        patch.object(SakaCLI, "_connect", side_effect=damaged),
+        pytest.raises(SettingsError),
+    ):
+        await run_messages(tmp_path, client, make_manager(client))
 
 
 @pytest.mark.asyncio

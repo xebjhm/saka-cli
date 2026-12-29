@@ -44,3 +44,12 @@ def test_guard_refuses_and_records_access_to_the_real_folder(guard_real_user_dat
 
     assert len(guard_real_user_data) == 1
     guard_real_user_data.clear()  # expected here, so do not fail this test
+
+
+@pytest.mark.parametrize("run", [1, 2])
+def test_browser_channel_of_one_test_does_not_reach_the_next(run):
+    assert "PYSAKA_BROWSER_CHANNEL" not in os.environ
+
+    SakaCLI(group=Group.NOGIZAKA46)._make_client({}, {}, None)
+
+    assert os.environ["PYSAKA_BROWSER_CHANNEL"] == "chrome"

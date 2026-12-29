@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pysaka import ApiError, Group, SessionExpiredError, get_user_data_dir
+from pysaka.credentials import NoSecureKeyringError
 from structlog.testing import capture_logs
 
 from saka_cli.cli import SakaCLI, SettingsError, main
@@ -149,6 +150,41 @@ def test_missing_keyring_is_reported_as_that():
     setup.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "error, way_out",
+    [(NoSecureKeyringError("秘密の詳細"), True), (RuntimeError("秘密の詳細"), False)],
+    ids=["no-keyring", "other"],
+)
+@pytest.mark.parametrize("step", ["wizard", "run", "sign-in"])
+def test_unusable_keyring_is_said_the_same_way_everywhere(step, error, way_out):
+    cli = SakaCLI()
+    start = {
+        "wizard": lambda: cli.list_msg_members(False),
+        "run": cli.run,
+        "sign-in": cli.setup_wizard,
+    }[step]
+    signed_in = AsyncMock(return_value={"access_token": "at"})
+    with (
+        patch("pysaka.credentials.TokenManager", side_effect=error),
+        patch("saka_cli.cli.BrowserAuth.login", new=signed_in),
+        patch("builtins.print"),
+        capture_logs() as logs,
+    ):
+        assert not asyncio.run(start())
+
+    line = get_string("error_secure_storage").format(type(error).__name__)
+    assert errors(logs)[:2] == [line, get_string("error_keyring_required")]
+    assert (get_string("error_keyring_plaintext") in errors(logs)) is way_out
+    assert "秘密" not in str(logs)
+
+
+@pytest.mark.parametrize("lang", sorted(STRINGS))
+def test_way_out_without_a_keyring_names_the_variable(lang):
+    text = STRINGS[lang]["error_keyring_plaintext"]
+
+    assert "PYSAKA_ALLOW_PLAINTEXT_KEYRING=1" in text
+
+
 def test_offline_after_the_sign_in_is_not_a_sign_in_problem():
     client = make_client()
     client.get_groups.side_effect = ApiError("Network error")
@@ -198,6 +234,54 @@ def test_blog_member_ids_stay_as_typed():
         config = SakaCLI().run_interactive_wizard(force_lang=True)
 
     assert config["members"] == ["01", "7"]
+
+
+@pytest.mark.parametrize("slip", ["7番", "7, なな", ","])
+def test_a_slip_in_the_member_ids_is_asked_again(slip):
+    # service, terms, output folder, mode, past subscriptions, members twice
+    code, logs, run, shown = run_main(WIZARD, ["1", "y", "", "1", "n", slip, "7"])
+
+    assert code is None
+    assert run.call_args.kwargs["group_ids"] == [7]
+    assert shown.count(get_string("msg_id_prompt")) == 2
+    assert events(logs).count(get_string("wizard_ids_not_understood")) == 1
+
+
+@pytest.mark.parametrize("slip", ["01 名前", "０１", ","])
+def test_a_slip_in_the_blog_member_ids_is_asked_again(slip):
+    members = AsyncMock(return_value={"01": "名前いち"})
+    with patch.object(SakaCLI, "fetch_blog_members", new=members):
+        # service, terms, output folder, mode, members twice
+        code, logs, run, shown = run_main(WIZARD, ["1", "y", "", "2", slip, "01"])
+
+    assert code is None
+    assert run.call_args.kwargs["member_ids"] == ["01"]
+    assert shown.count(get_string("blog_id_prompt")) == 2
+    assert events(logs).count(get_string("wizard_ids_not_understood")) == 1
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        WIZARD + ["-g", "5"],
+        WIZARD + ["-m", "6"],
+        ["saka-cli", "--lang", "en", "-m", "6"],
+    ],
+    ids=["-g", "-m", "no-service"],
+)
+def test_the_wizard_decides_and_not_the_ids_of_the_command_line(argv):
+    line = get_string("wizard_ignores_ids")
+
+    # service, terms, output folder, mode, past subscriptions, members: all
+    _, logs, run, _ = run_main(argv, ["1", "y", "", "1", "n", ""])
+
+    assert run.call_args.kwargs["group_ids"] is None
+    assert run.call_args.kwargs["member_ids"] is None
+    assert events(logs).count(line) == 1
+
+    # Said before the first question, and only when there is something to say.
+    assert line in events(run_main(argv, [EOFError()])[1])
+    assert line not in events(run_main(WIZARD, [EOFError()])[1])
 
 
 # --- options of the command line are the defaults ----------------------------------
@@ -282,12 +366,7 @@ def test_ctrl_c_while_the_member_list_is_read():
     assert get_string("run_interrupted") in events(logs)
 
 
-@pytest.mark.parametrize(
-    "answers, code, line",
-    [(press_ctrl_c, None, "run_interrupted"), ([EOFError()], 1, "input_closed")],
-    ids=["ctrl-c", "closed"],
-)
-def test_cleanup_question_can_be_stopped(answers, code, line):
+def test_ctrl_c_at_the_cleanup_question():
     went_on = []
 
     async def cleanup(self):
@@ -295,17 +374,37 @@ def test_cleanup_question_can_be_stopped(answers, code, line):
         went_on.append(True)
 
     with patch.object(SakaCLI, "cleanup_wizard", cleanup):
-        result, logs, _, _ = run_main(["saka-cli", "--cleanup"], answers)
+        result, logs, _, _ = run_main(["saka-cli", "--cleanup"], press_ctrl_c)
 
-    assert result == code
-    assert get_string(line) in events(logs)
+    assert result is None
+    assert get_string("run_interrupted") in events(logs)
     assert went_on == []
+
+
+def test_cleanup_that_cannot_ask_says_so_and_removes_nothing():
+    cli = SakaCLI(group=Group.NOGIZAKA46)
+    cli.save_config({"tos_agreed": True})
+
+    code, logs, _, _ = run_main(["saka-cli", "--cleanup"], [EOFError()])
+
+    assert code == 1
+    assert errors(logs) == [get_string("cleanup_input_closed")]
+    assert cli.config_file.exists()
 
 
 @pytest.mark.parametrize("cleaned, code", [(True, None), (None, None), (False, 1)])
 def test_cleanup_that_left_something_exits_with_1(cleaned, code):
     with patch.object(SakaCLI, "cleanup_wizard", new=AsyncMock(return_value=cleaned)):
         assert run_main(["saka-cli", "--cleanup"], [])[0] == code
+
+
+def test_unexpected_error_is_shown_without_its_text():
+    with patch.object(SakaCLI, "check_tos", side_effect=RuntimeError("秘密の詳細")):
+        code, logs, _, _ = run_main(BATCH, [])
+
+    assert code == 1
+    assert get_string("run_fatal").format("RuntimeError") in events(logs)
+    assert "秘密" not in str(logs)
 
 
 def run_with_an_ended_session(answers):

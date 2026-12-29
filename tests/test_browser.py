@@ -212,15 +212,8 @@ async def test_browser_that_does_not_start_after_the_install_is_no_install_error
 # --- the silent renewal ----------------------------------------------------------
 
 
-@pytest.fixture
-def no_channel_set(monkeypatch):
-    # Set first, so that the variable is removed again after the test.
-    monkeypatch.setenv("PYSAKA_BROWSER_CHANNEL", "")
-    monkeypatch.delenv("PYSAKA_BROWSER_CHANNEL")
-
-
 @pytest.mark.asyncio
-async def test_silent_renewal_never_downloads_a_browser(tmp_path, no_channel_set):
+async def test_silent_renewal_never_downloads_a_browser(tmp_path):
     SakaCLI(group=Group.HINATAZAKA46)._make_client({}, {}, None)
     launch = AsyncMock(side_effect=PlaywrightError("Executable doesn't exist at x"))
 

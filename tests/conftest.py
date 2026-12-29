@@ -42,6 +42,26 @@ class FakeKeyring(KeyringBackend):
             raise PasswordDeleteError("no such entry")
 
 
+class FakePlaintextKeyring(FakeKeyring):
+    """The store of ``keyrings.alt``: every instance reads the same file.
+
+    The entries are in memory; the file is only made, as the real one is, by the
+    first entry written. ``fake_keyrings`` sets both for each test.
+    """
+
+    entries: dict = {}
+    file_path = ""
+
+    def __init__(self):
+        KeyringBackend.__init__(self)  # not FakeKeyring's: the entries are shared
+
+    def set_password(self, service, username, password):
+        path = Path(self.file_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        super().set_password(service, username, password)
+
+
 def _norm(path) -> str:
     return os.path.normcase(os.path.abspath(os.fsdecode(path)))
 
@@ -129,7 +149,8 @@ def guard_real_user_data():
 
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path_factory, monkeypatch):
-    """A temporary home folder and an empty, fake credential store."""
+    """A temporary home folder, an empty, fake credential store and no settings of
+    pysaka in the environment."""
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))  # Path.home() on POSIX
     monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows
@@ -139,6 +160,10 @@ def isolated_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
     monkeypatch.delenv("PYSAKA_ALLOW_PLAINTEXT_KEYRING", raising=False)
+    # The tool itself sets this one, for the whole process. Set first, so that it is
+    # put back after the test also when the test ran without it.
+    monkeypatch.setenv("PYSAKA_BROWSER_CHANNEL", "")
+    monkeypatch.delenv("PYSAKA_BROWSER_CHANNEL")
 
     token_manager = MagicMock(name="TokenManager")
     token_manager.return_value.load_session.return_value = None
@@ -147,15 +172,18 @@ def isolated_home(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def fake_keyrings(monkeypatch):
+def fake_keyrings(monkeypatch, isolated_home):
     """In-memory stores for code that reaches the keyring directly.
 
     Returns:
         The system store and the plaintext store of ``keyrings.alt``.
     """
-    system, plaintext = FakeKeyring(), FakeKeyring()
+    file = isolated_home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
+    monkeypatch.setattr(FakePlaintextKeyring, "entries", {})
+    monkeypatch.setattr(FakePlaintextKeyring, "file_path", str(file))
+    system, plaintext = FakeKeyring(), FakePlaintextKeyring()
     monkeypatch.setattr("keyring.core._keyring_backend", system)
-    monkeypatch.setattr("keyrings.alt.file.PlaintextKeyring", lambda: plaintext)
+    monkeypatch.setattr("keyrings.alt.file.PlaintextKeyring", FakePlaintextKeyring)
     return system, plaintext
 
 

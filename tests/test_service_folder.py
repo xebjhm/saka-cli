@@ -6,11 +6,13 @@ fake, and conftest.py isolates the home folder and the keyring.
 
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from pysaka import Group
+from pysaka.blog import BlogEntry
 from structlog.testing import capture_logs
 
 from saka_cli.cli import SakaCLI
@@ -243,12 +245,18 @@ async def test_closing_line_names_the_state_file_in_use(tmp_path):
 async def test_blogs_and_messages_share_the_service_folder(tmp_path):
     class OnePost:
         async def get_blogs(self, member_id, skipped=None):
-            yield MagicMock(id="1")
+            yield BlogEntry(
+                id="1",
+                title="題名 🌸",
+                content="<p>本文</p>",
+                published_at=datetime(2024, 3, 5, 12, 30),
+                url="https://example.invalid/1",
+            )
 
     cli = SakaCLI(output_dir=str(tmp_path), group=Group.SAKURAZAKA46)
-    cli._save_blog_html = AsyncMock()
     with patch("pysaka.blog.get_scraper", return_value=OnePost()):
         await cli.run(mode="blog", blog_members_cache={"1": "名前"})
 
-    display_name = cli._save_blog_html.await_args.args[4]
-    assert cli._service_dir() == tmp_path / display_name == tmp_path / SAKURA
+    assert cli._service_dir() == tmp_path / SAKURA
+    post = tmp_path / SAKURA / "blogs" / "名前" / "20240305_1"
+    assert (post / "index.html").is_file()

@@ -3,20 +3,25 @@
 The posts are built by the SDK's parsers from the address forms of their sites.
 """
 
+import errno
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pysaka import Group
 from pysaka.blog import get_scraper
+from structlog.testing import capture_logs
 
 from saka_cli.cli import SakaCLI
+from saka_cli.strings import get_string
 
 NOGI = "https://www.nogizaka46.com"
 
 
 class Answer:
-    def __init__(self, status):
+    def __init__(self, status, body):
         self.status = status
+        self.body = body
 
     async def __aenter__(self):
         return self
@@ -25,17 +30,24 @@ class Answer:
         return False
 
     async def read(self):
-        return b"picture"
+        return self.body
 
 
 class Site:
-    """Hands over every picture except the refused ones."""
+    """An HTTP session that hands over every picture except the refused ones."""
 
-    def __init__(self, refused=()):
+    def __init__(self, refused=(), body=b"picture"):
         self.refused = set(refused)
+        self.body = body
 
     def get(self, url):
-        return Answer(403 if url in self.refused else 200)
+        return Answer(403 if url in self.refused else 200, self.body)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
 
 
 def _nogizaka_post(text):
@@ -55,7 +67,7 @@ def _nogizaka_post(text):
 async def _page(tmp_path, group, entry, site):
     cli = SakaCLI(output_dir=str(tmp_path), group=group)
     scraper = get_scraper(group, site)
-    folder = await cli._save_blog_html(site, entry, "1", "テスト", "g", scraper)
+    folder = await cli._save_blog_html(site, entry, "1", "テスト", scraper, [])
     return folder, (folder / "index.html").read_text(encoding="utf-8")
 
 
@@ -125,3 +137,74 @@ async def test_a_refused_picture_keeps_its_address_and_is_logged(tmp_path):
     log.warning.assert_called_once_with(
         "blog_picture_not_saved", post_id="100", status=403
     )
+
+
+# --- a run over posts that may have been saved before --------------------------------
+
+
+async def _back_up(tmp_path, entry, site):
+    """Back up one member's blog of one post; returns the result, lines and page."""
+    scraper = get_scraper(Group.NOGIZAKA46, site)
+
+    async def get_blogs(member_id, skipped=None):
+        yield entry
+
+    scraper.get_blogs = get_blogs
+    cli = SakaCLI(output_dir=str(tmp_path), group=Group.NOGIZAKA46)
+    with (
+        patch("pysaka.blog.get_scraper", return_value=scraper),
+        patch("aiohttp.ClientSession", return_value=site),
+        capture_logs() as logs,
+    ):
+        result = await cli.run(mode="blog", blog_members_cache={"1": "テスト"})
+    (page,) = tmp_path.glob("*/blogs/*/*/index.html")
+    return result, [entry["event"] for entry in logs], page
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["refused", "not-written"])
+async def test_a_picture_of_an_earlier_run_is_kept(tmp_path, failure):
+    entry = _nogizaka_post('<img src="/files/a.jpg">')
+    await _back_up(tmp_path, entry, Site())
+
+    if failure == "refused":
+        site = Site(refused=[f"{NOGI}/files/a.jpg"])
+        result, lines, page = await _back_up(tmp_path, entry, site)
+    else:
+        disk_full = OSError(errno.ENOSPC, "no space")
+        with patch.object(Path, "replace", side_effect=disk_full):
+            result, lines, page = await _back_up(tmp_path, entry, Site(body=b"new"))
+
+    assert result is True
+    assert get_string("run_done_partial") not in lines
+    assert '<img src="./images/img_0.jpg">' in page.read_text(encoding="utf-8")
+    pictures = {p.name: p.read_bytes() for p in (page.parent / "images").iterdir()}
+    assert pictures == {"img_0.jpg": b"picture"}
+
+
+@pytest.mark.asyncio
+async def test_pictures_without_a_file_are_counted(tmp_path):
+    entry = _nogizaka_post(
+        '<img src="/files/a.jpg"><img src="/files/b.jpg"><img src="/files/c.jpg">'
+    )
+    site = Site(refused=[f"{NOGI}/files/a.jpg", f"{NOGI}/files/c.jpg"])
+
+    result, lines, page = await _back_up(tmp_path, entry, site)
+
+    assert result is False
+    assert get_string("run_left_blog_pictures").format(2) in lines
+    assert not any(
+        line.startswith(get_string("run_left_unsaved").format("")) for line in lines
+    )
+    assert '<img src="/files/a.jpg">' in page.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_an_empty_answer_is_not_a_saved_picture(tmp_path):
+    entry = _nogizaka_post('<img src="/files/a.jpg">')
+
+    result, lines, page = await _back_up(tmp_path, entry, Site(body=b""))
+
+    assert result is False
+    assert get_string("run_left_blog_pictures").format(1) in lines
+    assert '<img src="/files/a.jpg">' in page.read_text(encoding="utf-8")

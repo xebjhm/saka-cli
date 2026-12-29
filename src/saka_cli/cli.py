@@ -2,6 +2,7 @@ import asyncio
 import html
 import argparse
 import contextlib
+import errno
 import os
 import signal
 import time
@@ -29,7 +30,7 @@ from pysaka import (
     RateLimitedError,
 )
 from pysaka.blog import BlogListError, SkippedPost
-from pysaka.credentials import CredentialStoreError
+from pysaka.credentials import CredentialStoreError, NoSecureKeyringError
 from pysaka.net_policy import as_int_id
 from pysaka.roster import author_id
 from pysaka.utils import CANCELED_STATES, media_file_is_present, normalize_message
@@ -136,6 +137,47 @@ def get_cli_prefs_file() -> Path:
     return _settings_folder() / CLI_PREFS_FILE
 
 
+def _shown_path(path: Path) -> str:
+    """``path`` as it is shown: from ``~/`` on, or only its name outside the home."""
+    try:
+        return "~/" + path.relative_to(Path.home()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _describe_error(error: BaseException) -> tuple[str, dict[str, Any]]:
+    """An error without its text, which can hold a path, an address or an answer.
+
+    Returns:
+        What to show, ``Type`` or ``Type (code)``, and the fields to log:
+        ``error_type`` and, where the error has one, ``status`` (HTTP) and ``reason``
+        (a code of the SDK or the name of a system error, such as ``ENOSPC``).
+    """
+    fields: dict[str, Any] = {"error_type": type(error).__name__}
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        fields["status"] = status
+    reason = None
+    if isinstance(error, (BlogListError, CredentialStoreError)):
+        reason = error.reason
+    elif type(error).__module__ == "builtins" and isinstance(error, OSError):
+        # Only these: a TLS error, for one, is an OSError with a number of its own.
+        reason = errno.errorcode.get(error.errno or 0)
+    if reason:
+        fields["reason"] = reason
+    code = fields.get("status", fields.get("reason"))
+    shown = fields["error_type"] + (f" ({code})" if code is not None else "")
+    return shown, fields
+
+
+def _error_places(error: BaseException) -> list[str]:
+    """Where an error was raised, outermost call first: ``file:line function``."""
+    return [
+        f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
+        for frame in traceback.extract_tb(error.__traceback__)
+    ]
+
+
 class SettingsError(Exception):
     """The settings cannot be used. The text is the line to show the person.
 
@@ -145,11 +187,7 @@ class SettingsError(Exception):
     """
 
     def __init__(self, reason: str, path: Path):
-        try:
-            place = "~/" + path.relative_to(Path.home()).as_posix()
-        except ValueError:  # outside the home folder
-            place = path.name
-        super().__init__(get_string(f"settings_{reason}").format(place))
+        super().__init__(get_string(f"settings_{reason}").format(_shown_path(path)))
         self.reason = reason
 
 
@@ -257,6 +295,26 @@ def _id_list_argument(value: str) -> list[str]:
         ) from None
 
 
+def _ask_ids(prompt: str, ascii_only: bool = False) -> list[str]:
+    """Ask for IDs until the answer is a list of them.
+
+    Args:
+        prompt: The question.
+        ascii_only: Take ASCII digits only, as in the blog member IDs.
+
+    Returns:
+        The IDs as typed; empty when only Enter was pressed, which means all.
+    """
+    while True:
+        answer = input(prompt).strip()
+        if not answer:
+            return []
+        if answer.isascii() or not ascii_only:
+            with contextlib.suppress(ValueError):
+                return _split_ids(answer)
+        logger.warning(get_string("wizard_ids_not_understood"))
+
+
 def _old_data_dir() -> Path:
     """The settings folder of version 0.1.1. Looking it up does not create it."""
     import platform
@@ -269,31 +327,59 @@ def _old_data_dir() -> Path:
     return Path.home() / ".local" / "share" / OLD_STORE_NAME
 
 
-def _remove_old_signins() -> tuple[int, bool]:
+def _signin_stores() -> tuple[list, bool]:
+    """The keyrings a sign-in can be in, the plaintext one of ``keyrings.alt`` first.
+
+    The plaintext one is listed only when its file exists: the SDK's test of a
+    keyring would create the file.
+
+    Returns:
+        The keyrings, and whether the system keyring could not be opened.
+    """
+    import keyring
+
+    stores: list = []
+    system: Any = None
+    failed = False
+    try:
+        system = keyring.get_keyring()
+    except Exception as e:
+        failed = True
+        logger.warning(
+            "cleanup_item_failed", kind="keyring", error_type=type(e).__name__
+        )
+    try:
+        from keyrings.alt.file import PlaintextKeyring
+    except ImportError:
+        logger.debug("cleanup_no_plaintext_store")
+    else:
+        plaintext = PlaintextKeyring()
+        if Path(plaintext.file_path).is_file():
+            stores.append(plaintext)
+        else:
+            logger.debug("cleanup_plaintext_store_empty")
+        if isinstance(system, PlaintextKeyring):  # what keyring uses without another
+            system = None
+    if system is not None:
+        stores.append(system)
+    return stores, failed
+
+
+def _remove_old_signins(stores: list) -> tuple[int, bool]:
     """Delete the sign-ins version 0.1.1 stored, one entry per service.
 
-    They are in the system keyring or, where that did not work, in the plaintext
-    store of ``keyrings.alt``; both are looked at.
+    Args:
+        stores: The keyrings to look in (``_signin_stores``).
 
     Returns:
         How many entries were removed, and whether one may still be stored.
     """
-    import keyring
     from keyring.errors import NoKeyringError
 
-    stores = [keyring.get_keyring]
-    try:
-        from keyrings.alt.file import PlaintextKeyring
-
-        stores.append(PlaintextKeyring)
-    except ImportError:
-        logger.debug("cleanup_no_plaintext_store")
-
     removed, left = 0, False
-    for open_store in stores:
+    for store in stores:
         for service in OLD_SERVICES:
             try:
-                store = open_store()
                 if store.get_password(OLD_STORE_NAME, service) is None:
                     continue
                 try:
@@ -323,42 +409,56 @@ def _remove_old_signins() -> tuple[int, bool]:
     return removed, left
 
 
-def _remove_signins() -> tuple[int, bool]:
+def _remove_signins(stores: list) -> tuple[int, bool]:
     """Delete the stored sign-in of every service (SakaDesk uses the same ones).
+
+    The SDK checks and counts what it deletes only in the keyring in use, so each
+    store is put in use in turn; the last one stays in use.
+
+    Args:
+        stores: The keyrings to clear (``_signin_stores``). The plaintext one has to
+            come first: with another keyring in use the SDK empties it unchecked.
 
     Returns:
         How many were removed, and whether one may still be stored.
     """
+    import keyring
     from keyring.errors import NoKeyringError
-    from pysaka.credentials import NoSecureKeyringError, TokenManager
-
-    try:
-        try:
-            tokens = TokenManager()
-        except NoSecureKeyringError as e:
-            if not isinstance(e.__cause__, NoKeyringError):
-                raise  # there is a keyring, and it cannot be asked
-            # No system keyring: a sign-in can only be in the plaintext store.
-            tokens = TokenManager(allow_plaintext_fallback=True)
-    except Exception as e:
-        logger.warning(
-            "cleanup_item_failed", kind="signin", error_type=type(e).__name__
-        )
-        return 0, True
+    from pysaka.credentials import PLAINTEXT_FALLBACK_ENV, TokenManager
 
     removed, left = 0, False
-    for group in Group:
-        try:
-            if tokens.delete_session_strict(group.value):
-                removed += 1
-        except Exception as e:
-            left = True
-            logger.warning(
-                "cleanup_item_failed",
-                kind="signin",
-                group=group.value,
-                error_type=type(e).__name__,
-            )
+    # With this variable the SDK uses the plaintext store, and creates it, in place
+    # of a keyring that does not work.
+    fallback = os.environ.pop(PLAINTEXT_FALLBACK_ENV, None)
+    try:
+        for store in stores:
+            try:
+                keyring.set_keyring(store)
+                tokens = TokenManager()
+            except Exception as e:
+                if isinstance(e.__cause__, NoKeyringError):  # nothing is in it
+                    logger.debug("cleanup_no_system_keyring")
+                    continue
+                left = True
+                logger.warning(
+                    "cleanup_item_failed", kind="signin", error_type=type(e).__name__
+                )
+                continue
+            for group in Group:
+                try:
+                    if tokens.delete_session_strict(group.value):
+                        removed += 1
+                except Exception as e:
+                    left = True
+                    logger.warning(
+                        "cleanup_item_failed",
+                        kind="signin",
+                        group=group.value,
+                        error_type=type(e).__name__,
+                    )
+    finally:
+        if fallback is not None:
+            os.environ[PLAINTEXT_FALLBACK_ENV] = fallback
     return removed, left
 
 
@@ -637,11 +737,7 @@ class SakaCLI:
                 print(f"[{m_id}] {m_name}")
 
             # Kept as typed: a blog member id can start with a zero.
-            chosen = input(get_string("blog_id_prompt")).replace(",", " ").split()
-            if not all(m_id.isascii() and m_id.isdecimal() for m_id in chosen):
-                logger.warning("Invalid IDs, selecting all.")
-                chosen = []
-            config["members"] = chosen
+            config["members"] = _ask_ids(get_string("blog_id_prompt"), ascii_only=True)
 
             # Cache members to avoid duplicate fetch in run_blog_backup
             config["_blog_members_cache"] = members
@@ -684,15 +780,9 @@ class SakaCLI:
             for m in offline_members:
                 print(f"[{m['id']}] {m['name']}")
 
-        sel = input(get_string("msg_id_prompt")).strip()
-        if sel:
-            try:
-                config["members"] = [int(x) for x in sel.replace(",", " ").split()]
-            except ValueError:
-                logger.warning("Invalid member IDs, selecting all.")
-                config["members"] = []
-        else:
-            config["members"] = []
+        config["members"] = [
+            int(m_id) for m_id in _ask_ids(get_string("msg_id_prompt"))
+        ]
 
         print(get_string("interactive_end"))
         return config
@@ -704,7 +794,8 @@ class SakaCLI:
 
         Returns:
             None when the person declined, False when something could not be
-            removed (and was named), True otherwise.
+            removed (and was named) or the question could not be asked, because
+            the input is closed, True otherwise.
         """
         import platform
 
@@ -716,7 +807,11 @@ class SakaCLI:
         if is_linux:
             print(get_string("cleanup_linux_chrome"))
 
-        confirm = input(get_string("cleanup_confirm"))
+        try:
+            confirm = input(get_string("cleanup_confirm"))
+        except EOFError:
+            logger.error(get_string("cleanup_input_closed"))
+            return False
         if confirm.lower() != "y":
             logger.info(get_string("cleanup_aborted"))
             return None
@@ -724,15 +819,15 @@ class SakaCLI:
         logger.info(get_string("cleanup_removing"))
         left: list[str] = []  # String keys of the kinds that may still be there
 
-        # Sign-ins. Version 0.1.1's first: opening pysaka's store can switch the
-        # keyring in use to the plaintext one.
-        old_signins, old_signin_left = _remove_old_signins()
-        signins, signin_left = _remove_signins()
+        # Sign-ins, of version 0.1.1 and of today
+        stores, store_failed = _signin_stores()
+        old_signins, old_signin_left = _remove_old_signins(stores)
+        signins, signin_left = _remove_signins(stores)
         if old_signins + signins:
             logger.info(
                 get_string("cleanup_removed_signins").format(old_signins + signins)
             )
-        if old_signin_left or signin_left:
+        if store_failed or old_signin_left or signin_left:
             left.append("cleanup_kind_signin")
 
         # Browser session (not get_auth_dir(): that creates the folder)
@@ -783,7 +878,7 @@ class SakaCLI:
             logger.info(get_string("cleanup_done"))
         logger.info(get_string("cleanup_safe_note").format(self.output_dir))
 
-        # Linux-only: Offer to remove Chrome
+        # Linux-only: Chrome stays; show how to remove it
         if is_linux:
             logger.info(get_string("cleanup_linux_chrome_cmd"))
         return not left
@@ -813,7 +908,7 @@ class SakaCLI:
             auth_dir = get_auth_dir()
         except OSError as e:
             raise SettingsError("no_access", Path(e.filename or "auth_data")) from e
-        logger.info(get_string("setup_auth_dir").format(auth_dir))
+        logger.info(get_string("setup_auth_dir").format(_shown_path(auth_dir)))
 
         async def open_sign_in():
             return await BrowserAuth.login(
@@ -857,8 +952,7 @@ class SakaCLI:
                     creds.get("cookies"),
                 )
             except Exception as e:
-                logger.error(get_string("error_secure_storage").format(e))
-                logger.error(get_string("error_keyring_required"))
+                self._report_keyring_error(e)
                 return False
 
             # SAVE NON-SENSITIVE CONFIG (per-group settings)
@@ -872,6 +966,18 @@ class SakaCLI:
 
         logger.error(get_string("setup_login_fail"))
         return False
+
+    def _report_keyring_error(self, error: Exception) -> None:
+        """Say that the sign-in cannot be read or stored, and what helps."""
+        shown, fields = _describe_error(error)
+        logger.error(
+            get_string("error_secure_storage").format(shown),
+            service=self.group.value,
+            **fields,
+        )
+        logger.error(get_string("error_keyring_required"))
+        if isinstance(error, NoSecureKeyringError):
+            logger.error(get_string("error_keyring_plaintext"))
 
     @staticmethod
     def _is_chrome_missing(error: Exception) -> bool:
@@ -1069,6 +1175,8 @@ class SakaCLI:
             error_type=type(failure).__name__ if failure else None,
             status=getattr(failure, "status_code", None),
         )
+        if failure and isinstance(failure.__cause__, NoSecureKeyringError):
+            logger.error(get_string("error_keyring_plaintext"))
         return None
 
     async def run_blog_backup(self, member_ids=None, members_cache=None):
@@ -1080,15 +1188,12 @@ class SakaCLI:
 
         Returns:
             False when something was left out (the member list, part of a
-            member's blog or a post could not be read, or a post could not be
-            saved), True otherwise. A post removed from the site is reported but
-            does not count.
+            member's blog or a post could not be read, a post could not be saved,
+            or a picture of a saved post has no file), True otherwise. A post
+            removed from the site is reported but does not count.
         """
         import aiohttp
         from pysaka.blog import get_scraper
-        from pysaka.client import GROUP_CONFIG
-
-        display_name = GROUP_CONFIG[self.group].get("display_name", self.group.value)
 
         # Higher connection limit for parallel scanning
         connector = aiohttp.TCPConnector(limit=30)
@@ -1194,13 +1299,16 @@ class SakaCLI:
             dl_sem = asyncio.Semaphore(20)  # 20 concurrent downloads
 
             unsaved: list[str] = []  # Ids of the posts that could not be saved
+            missing_pictures = 0  # Pictures of saved posts without a file
 
             async def download_task(task_data, pbar):
+                nonlocal missing_pictures
                 entry, m_id, m_name = task_data
                 async with dl_sem:
+                    missing: list[str] = []
                     try:
                         await self._save_blog_html(
-                            session, entry, m_id, m_name, display_name, scraper
+                            session, entry, m_id, m_name, scraper, missing
                         )
                     except Exception as e:  # cancellation is not an Exception
                         # One bad post must not end the others' download.
@@ -1210,6 +1318,8 @@ class SakaCLI:
                             post_id=entry.id,
                             error_type=type(e).__name__,
                         )
+                    else:
+                        missing_pictures += len(missing)
                     pbar.update(1)
 
             with tqdm(
@@ -1220,7 +1330,10 @@ class SakaCLI:
                 await asyncio.gather(*[download_task(t, dl_pbar) for t in all_tasks])
 
             return not self._log_left_out(
-                blogs=incomplete, posts=sum(unread_posts), unsaved=len(unsaved)
+                blogs=incomplete,
+                posts=sum(unread_posts),
+                unsaved=len(unsaved),
+                pictures=missing_pictures,
             )
 
     @staticmethod
@@ -1235,6 +1348,7 @@ class SakaCLI:
         not_found=(),
         members_not_found=(),
         no_members=(),
+        pictures=0,
     ) -> bool:
         """Print the closing summary of what this run left out.
 
@@ -1249,6 +1363,7 @@ class SakaCLI:
             not_found: Ids of the rooms asked for that the account does not have.
             members_not_found: Ids of the members asked for that no room lists.
             no_members: Names of the open rooms whose member list came back empty.
+            pictures: Number of blog pictures that have no saved file.
 
         Returns:
             True when something was left out (and printed), False otherwise.
@@ -1264,6 +1379,7 @@ class SakaCLI:
             or not_found
             or members_not_found
             or no_members
+            or pictures
         ):
             return False
         logger.warning(get_string("run_done_partial"))
@@ -1295,9 +1411,41 @@ class SakaCLI:
             logger.warning(get_string("run_left_posts").format(posts))
         if unsaved:
             logger.warning(get_string("run_left_unsaved").format(unsaved))
+        if pictures:
+            logger.warning(get_string("run_left_blog_pictures").format(pictures))
         if failed_files:
             logger.warning(get_string("run_left_files_failed").format(failed_files))
         return True
+
+    @staticmethod
+    async def _save_picture(session, url: str, path: Path) -> Optional[dict[str, Any]]:
+        """Download one blog picture to ``path``.
+
+        It is written next to ``path`` first, so a failure leaves a picture that an
+        earlier run saved there as it was.
+
+        Returns:
+            None when it was saved, otherwise the fields to log about the failure.
+        """
+        import aiofiles  # type: ignore[import-untyped]
+
+        part = path.with_name(f"{path.name}.part")
+        try:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return {"status": resp.status}
+                data = await resp.read()
+            if not data:
+                return {"reason": "empty"}
+            try:
+                async with aiofiles.open(part, "wb") as f:
+                    await f.write(data)
+                part.replace(path)
+            finally:
+                part.unlink(missing_ok=True)
+        except Exception as e:  # the type only: the text can hold a path
+            return {"error_type": type(e).__name__}
+        return None
 
     async def _save_blog_html(
         self,
@@ -1305,15 +1453,19 @@ class SakaCLI:
         entry,
         member_id: str,
         member_name: str,
-        display_name: str,
         scraper,
+        missing_pictures: list[str],
     ) -> Path:
         """
         Save a blog entry as HTML with downloaded images.
         For CLI users who want human-readable offline viewing.
 
-        ``scraper`` is the SDK scraper the post was read with; it makes the
-        addresses in the post absolute.
+        Args:
+            scraper: The SDK scraper the post was read with; it makes the addresses in
+                the post absolute.
+            missing_pictures: Gets the address of every picture that has no file
+                afterwards, neither from this run nor from an earlier one. The page
+                keeps the address of such a picture on the site.
 
         Returns:
             Path to the saved directory.
@@ -1335,7 +1487,7 @@ class SakaCLI:
         )
         dir_name = f"{date_str}_{entry.id}"
 
-        base_dir = self.output_dir / display_name / "blogs" / safe_name / dir_name
+        base_dir = self._service_dir() / "blogs" / safe_name / dir_name
         base_dir.mkdir(parents=True, exist_ok=True)
 
         # Download Images & rewrite URLs
@@ -1352,24 +1504,24 @@ class SakaCLI:
                 img_name = f"img_{idx}.{ext}"
                 img_path = img_dir / img_name
 
-                try:
-                    async with session.get(img_url) as resp:
-                        if resp.status == 200:
-                            data = await resp.read()
-                            async with aiofiles.open(img_path, "wb") as f:
-                                await f.write(data)
-                            saved[img_url] = f"./images/{img_name}"
-                        else:
-                            logger.warning(
-                                "blog_picture_not_saved",
-                                post_id=entry.id,
-                                status=resp.status,
-                            )
-                except Exception as e:  # the type only: the text can hold a path
+                problem = await self._save_picture(session, img_url, img_path)
+                if problem is None:
+                    saved[img_url] = f"./images/{img_name}"
+                    continue
+                has_earlier_copy = False
+                with contextlib.suppress(OSError):  # a name no file can have
+                    has_earlier_copy = img_path.is_file() and bool(
+                        img_path.stat().st_size
+                    )
+                if has_earlier_copy:
+                    saved[img_url] = f"./images/{img_name}"
+                    logger.debug(
+                        "blog_picture_of_earlier_run_kept", post_id=entry.id, **problem
+                    )
+                else:
+                    missing_pictures.append(img_url)
                     logger.warning(
-                        "blog_picture_not_saved",
-                        post_id=entry.id,
-                        error_type=type(e).__name__,
+                        "blog_picture_not_saved", post_id=entry.id, **problem
                     )
 
         content = entry.content
@@ -1408,97 +1560,6 @@ h1 {{ margin-bottom: 0.5em; }}
 
         return base_dir
 
-    async def _save_blog_json(
-        self, session, entry, member_id: str, member_name: str, display_name: str
-    ) -> Path:
-        """
-        Save a blog entry as structured JSON for GUI app (SakaDesk).
-        Optimized for programmatic access, search indexing, and vector DB.
-
-        Returns:
-            Path to the saved directory.
-        """
-        import aiofiles
-        from bs4 import BeautifulSoup
-
-        # Folder: output/{DisplayName}/blogs/{MemberName}/{Date}_{ID}/
-        safe_name = "".join(
-            c
-            for c in member_name
-            if c.isalnum() or c in (" ", "_", "-", "ぁ-んァ-ン一-龯")
-        ).strip()
-        if not safe_name:
-            safe_name = f"member_{member_id}"
-        date_str = (
-            entry.published_at.strftime("%Y%m%d")
-            if entry.published_at
-            else UNDATED_BLOG_DATE
-        )
-        dir_name = f"{date_str}_{entry.id}"
-
-        base_dir = self.output_dir / display_name / "blogs" / safe_name / dir_name
-        base_dir.mkdir(parents=True, exist_ok=True)
-
-        # Download Images & build resources list
-        content = entry.content
-        images_data = []
-        img_dir = base_dir / "images"
-
-        if entry.images:
-            img_dir.mkdir(exist_ok=True)
-
-            for idx, img_url in enumerate(entry.images):
-                ext = img_url.split(".")[-1]
-                if "?" in ext:
-                    ext = ext.split("?")[0]
-                img_name = f"img_{idx}.{ext}"
-                img_path = img_dir / img_name
-                local_path = f"./images/{img_name}"
-
-                try:
-                    async with session.get(img_url) as resp:
-                        if resp.status == 200:
-                            data = await resp.read()
-                            async with aiofiles.open(img_path, "wb") as f:
-                                await f.write(data)
-                            content = content.replace(img_url, local_path)
-                            images_data.append(
-                                {
-                                    "original_url": img_url,
-                                    "local_path": local_path,
-                                    "caption": "",
-                                }
-                            )
-                except Exception as e:
-                    if logger:
-                        logger.warning(f"Failed to download image {img_url}: {e}")
-
-        # Extract plain text for search/vector DB
-        soup = BeautifulSoup(content, "html.parser")
-        plain_text = soup.get_text(separator="\n").strip()
-
-        # Structured JSON Schema
-        blog_data = {
-            "meta": {
-                "id": entry.id,
-                "member_id": member_id,
-                "member_name": member_name,
-                "title": entry.title,
-                "published_at": (
-                    entry.published_at.isoformat() if entry.published_at else None
-                ),
-                "url": entry.url,
-                "tags": [],
-            },
-            "content": {"html_raw": content, "plain_text": plain_text},
-            "resources": {"images": images_data},
-        }
-
-        async with aiofiles.open(base_dir / "blog.json", "w", encoding="utf-8") as f:
-            await f.write(json.dumps(blog_data, ensure_ascii=False, indent=2))
-
-        return base_dir
-
     def _service_dir(self) -> Path:
         """Folder of this service's messages, media and sync state.
 
@@ -1508,8 +1569,10 @@ h1 {{ margin-bottom: 0.5em; }}
         """
         from pysaka.client import GROUP_CONFIG
 
-        display_name = GROUP_CONFIG[self.group].get("display_name", self.group.value)
-        return self.output_dir / display_name
+        # Typed as ``object`` in the SDK: the services' settings differ in type.
+        config = GROUP_CONFIG[self.group]
+        name = config.get("display_name") if isinstance(config, dict) else None
+        return self.output_dir / (name if isinstance(name, str) else self.group.value)
 
     @staticmethod
     def _is_held_back(manager, gid: int, mid: int, cursor: str) -> bool:
@@ -2410,6 +2473,9 @@ h1 {{ margin-bottom: 0.5em; }}
             out, or when no room or member matches ``group_ids`` and
             ``member_ids``; True when it is complete; None when neither was given
             and there are no rooms to back up.
+
+        Raises:
+            SettingsError: The settings cannot be read or saved.
         """
         if mode == "blog":
             return await self.run_blog_backup(
@@ -2425,8 +2491,7 @@ h1 {{ margin-bottom: 0.5em; }}
             tm = TokenManager()
             token_data = tm.load_session(self.group.value)
         except Exception as e:
-            logger.error(get_string("error_secure_storage").format(e))
-            logger.error(get_string("error_keyring_required"))
+            self._report_keyring_error(e)
             return False
 
         if not token_data or not token_data.get("access_token"):
@@ -2594,7 +2659,6 @@ h1 {{ margin-bottom: 0.5em; }}
                             await self.manager.process_media_queue(
                                 session,
                                 chunk,
-                                concurrency=5,
                                 item_callback=count_failed,
                             )
                             pbar.update(len(chunk))
@@ -2626,9 +2690,12 @@ h1 {{ margin-bottom: 0.5em; }}
                 logger.info(get_string("run_output").format(self.output_dir.absolute()))
                 return complete
 
+        except SettingsError:  # its text is the line to show
+            raise
         except Exception as e:
-            logger.error(get_string("run_error").format(e))
-            logger.debug(traceback.format_exc())
+            shown, fields = _describe_error(e)
+            logger.error(get_string("run_error").format(shown), **fields)
+            logger.debug("run_error_places", places=_error_places(e))
             return False
 
 
@@ -2779,8 +2846,9 @@ def main():
         logger.error(str(e), reason=e.reason, error_type=type(e.__cause__).__name__)
         exit_code = 1
     except Exception as e:
-        logger.critical(get_string("run_fatal").format(e))
-        logger.debug(traceback.format_exc())
+        shown, fields = _describe_error(e)
+        logger.critical(get_string("run_fatal").format(shown), **fields)
+        logger.debug("run_fatal_places", places=_error_places(e))
         exit_code = 1
 
     if args.interactive and sys.platform == "win32":
@@ -2810,6 +2878,11 @@ def _start(
     # Interactive Mode overrides
     # Enable if explicitly requested OR implicitly if no service specified (and not cleanup)
     if args.interactive or (not args.service and not args.cleanup):
+        # The wizard's answer decides, also when it is "all".
+        if group_ids or member_ids:
+            logger.warning(get_string("wizard_ignores_ids"))
+            group_ids, member_ids = [], []
+
         cli_dummy = SakaCLI()  # Temp instance to run wizard
         wizard_config = cli_dummy.run_interactive_wizard(
             force_lang=bool(args.lang),

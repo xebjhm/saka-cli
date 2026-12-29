@@ -4,7 +4,10 @@ The keyrings are the in-memory ones of conftest.py and the home folder is
 temporary; ``TokenManager`` is the SDK's real one, so its strict delete runs.
 """
 
+import os
+import re
 import shutil
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -44,6 +47,16 @@ def _link(link, target):
         link.symlink_to(target, target_is_directory=True)
     except OSError:
         pytest.skip("this system does not allow symbolic links")
+
+
+def _no_keyring(monkeypatch, store):
+    """Make ``store`` answer as ``keyring`` does on a computer without one."""
+
+    def refuse(*args):
+        raise NoKeyringError("none")
+
+    for name in ("get_password", "set_password", "delete_password"):
+        monkeypatch.setattr(store, name, refuse)
 
 
 async def _cleanup(output_dir="output", log=None):
@@ -216,12 +229,7 @@ async def test_without_a_system_keyring_the_plaintext_store_is_cleared(
     fake_keyrings, monkeypatch
 ):
     system, plaintext = fake_keyrings
-
-    def no_keyring(*args):
-        raise NoKeyringError("none")
-
-    for name in ("get_password", "set_password", "delete_password"):
-        monkeypatch.setattr(system, name, no_keyring)
+    _no_keyring(monkeypatch, system)
     plaintext.set_password("pysaka:nogizaka46", "credential", "stored")
     plaintext.set_password("pyhako", "hinatazaka46", "old")
 
@@ -230,6 +238,63 @@ async def test_without_a_system_keyring_the_plaintext_store_is_cleared(
     assert result is True
     assert plaintext.entries == {}
     assert get_string("cleanup_removed_signins").format(2) in lines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [None, "1"])
+@pytest.mark.parametrize("default", ["none", "plaintext"])
+async def test_a_plaintext_store_that_is_not_there_is_not_created(
+    fake_keyrings, monkeypatch, allowed, default
+):
+    system, plaintext = fake_keyrings
+    _no_keyring(monkeypatch, system)
+    if default == "plaintext":  # keyring picks it itself where nothing else works
+        monkeypatch.setattr("keyring.core._keyring_backend", plaintext)
+    if allowed:
+        monkeypatch.setenv("PYSAKA_ALLOW_PLAINTEXT_KEYRING", allowed)
+
+    result, _, lines = await _cleanup()
+
+    assert result is True
+    assert get_string("cleanup_done") in lines
+    assert not Path(plaintext.file_path).exists()
+    assert os.environ.get("PYSAKA_ALLOW_PLAINTEXT_KEYRING") == allowed
+
+
+@pytest.mark.asyncio
+async def test_plaintext_sign_ins_beside_a_working_keyring_are_counted(fake_keyrings):
+    system, plaintext = fake_keyrings
+    RealTokenManager().save_session("nogizaka46", "access")
+    plaintext.set_password("pysaka:nogizaka46", "credential", "stored")
+    plaintext.set_password("pysaka:hinatazaka46", "credential", "stored")
+
+    result, _, lines = await _cleanup()
+
+    assert result is True
+    assert system.entries == {}
+    assert plaintext.entries == {}
+    assert get_string("cleanup_removed_signins").format(3) in lines
+
+
+@pytest.mark.asyncio
+async def test_a_plaintext_sign_in_that_stays_is_named(fake_keyrings, monkeypatch):
+    _, plaintext = fake_keyrings
+    plaintext.set_password("pysaka:nogizaka46", "credential", "stored")
+    delete = type(plaintext).delete_password
+
+    def refuse_sign_ins(self, service, username):
+        if service.startswith("pysaka:"):
+            raise PasswordDeleteError("refused")
+        delete(self, service, username)
+
+    monkeypatch.setattr(type(plaintext), "delete_password", refuse_sign_ins)
+
+    result, _, lines = await _cleanup()
+
+    assert result is False
+    kinds = get_string("cleanup_kind_signin")
+    assert get_string("cleanup_incomplete").format(kinds) in lines
+    assert get_string("cleanup_done") not in lines
 
 
 @pytest.mark.asyncio
@@ -249,9 +314,29 @@ async def test_a_locked_keyring_is_not_reported_as_cleared(fake_keyrings, monkey
     assert get_string("cleanup_incomplete").format(kinds) in lines
 
 
+# Each says that SakaDesk is signed out; the opposite sentence does not match.
+SIGNED_OUT = {
+    "en": "SakaDesk will be signed out",
+    "ja": "SakaDesk でも.*(サイン|ログ)アウトされます",
+    "zh-TW": "SakaDesk 也會一併登出",
+    "zh-CN": "SakaDesk 也会一并退出",
+    "yue": "SakaDesk 亦會一齊登出",
+}
+
+
 @pytest.mark.parametrize("language", list(STRINGS))
 def test_every_question_names_sakadesk(language):
     assert "SakaDesk" in STRINGS[language]["cleanup_confirm"]
+    assert re.search(SIGNED_OUT[language], STRINGS[language]["cleanup_confirm"])
+
+
+@pytest.mark.parametrize("language", list(STRINGS))
+def test_chrome_is_not_an_item_of_the_list(language):
+    """The list above it is numbered: what is in it is removed."""
+    line = STRINGS[language]["cleanup_linux_chrome"]
+
+    assert "Google Chrome" in line
+    assert not line[0].isdigit()
 
 
 @pytest.mark.parametrize(("finished", "code"), [(False, 1), (True, None)])

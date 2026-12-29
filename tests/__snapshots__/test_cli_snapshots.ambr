@@ -22,7 +22,8 @@
                           Member IDs to back up: numbers, separated by commas or
                           spaces. With --blog, the IDs from the official blog
                           site
-    --cleanup             Remove auth data and config files
+    --cleanup             Remove the stored sign-ins (SakaDesk is signed out
+                          too), the browser session and the settings
     --lang {en,ja,zh-TW,zh-CN,yue}
                           Language (en, ja, zh-TW, zh-CN, yue)
     -v, --verbose         Enable verbose logging

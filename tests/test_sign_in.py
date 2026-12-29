@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import pytest
-from pysaka import Client, Group
+from pysaka import Client, Group, get_auth_dir
 from structlog.testing import capture_logs
 
 from saka_cli.cli import SakaCLI
@@ -350,3 +350,15 @@ async def test_sign_in_that_was_not_finished_is_reported_and_stores_nothing(
 ):
     assert await sign_in_with(make_cli(tmp_path), None) is False
     assert store.session == STORED
+
+
+@pytest.mark.asyncio
+async def test_browser_folder_is_shown_without_the_home_folder(
+    tmp_path, store, isolated_home
+):
+    with capture_logs() as logs:
+        await sign_in_with(make_cli(tmp_path), None)
+
+    folder = "~/" + get_auth_dir().relative_to(isolated_home).as_posix()
+    assert get_string("setup_auth_dir").format(folder) in [e["event"] for e in logs]
+    assert str(isolated_home) not in str(logs)
