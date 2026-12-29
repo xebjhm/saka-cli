@@ -1,4 +1,5 @@
 import asyncio
+import html
 import argparse
 import time
 import json
@@ -8,7 +9,7 @@ import sys
 import structlog
 from collections import defaultdict
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from tqdm import tqdm
 from datetime import datetime, timezone
 import locale
@@ -85,6 +86,11 @@ DEFAULT_CONFIG = "config.json"
 # so it cannot collide with them and sorts after them.
 UNDATED_BLOG_DATE = "undated"
 CLI_PREFS_FILE = "cli_preferences.json"
+# A src or href attribute in the HTML of a blog post: start, quote, address.
+_ADDRESS_ATTRIBUTE = re.compile(
+    r"""(\b(?:src|href)\s*=\s*)(["'])([^"']+)\2""", re.IGNORECASE
+)
+
 # What version 0.1.1 wrote, and all that --cleanup removes of it: keyring entries
 # under this service name, one per service, and in the settings folder of the same
 # name the browser profile (auth_data) and these files. The desktop app of that
@@ -323,6 +329,26 @@ def _remove_if_empty(old_dir: Path, left: list[str]) -> None:
         logger.info(
             get_string("cleanup_removed").format(get_string("cleanup_kind_old_folder"))
         )
+
+
+def _use_saved_pictures(
+    content: str, saved: dict[str, str], absolute: Callable[[str], str]
+) -> str:
+    """Point every ``src`` and ``href`` of a saved picture at its local copy.
+
+    A post writes an address as the site sent it (Nogizaka46: often relative to
+    the site) or as the scraper rewrote it; ``absolute`` turns either into the
+    URL the picture was fetched from, which is what ``saved`` is keyed by. Other
+    addresses stay.
+    """
+
+    def swap(match: re.Match) -> str:
+        local = saved.get(absolute(html.unescape(match.group(3))))
+        if local is None:
+            return match.group(0)
+        return f"{match.group(1)}{match.group(2)}{local}{match.group(2)}"
+
+    return _ADDRESS_ATTRIBUTE.sub(swap, content)
 
 
 class SakaCLI:
@@ -978,7 +1004,7 @@ class SakaCLI:
                 async with dl_sem:
                     try:
                         await self._save_blog_html(
-                            session, entry, m_id, m_name, display_name
+                            session, entry, m_id, m_name, display_name, scraper
                         )
                     except Exception as e:  # cancellation is not an Exception
                         # One bad post must not end the others' download.
@@ -1024,11 +1050,20 @@ class SakaCLI:
         return True
 
     async def _save_blog_html(
-        self, session, entry, member_id: str, member_name: str, display_name: str
+        self,
+        session,
+        entry,
+        member_id: str,
+        member_name: str,
+        display_name: str,
+        scraper,
     ) -> Path:
         """
         Save a blog entry as HTML with downloaded images.
         For CLI users who want human-readable offline viewing.
+
+        ``scraper`` is the SDK scraper the post was read with; it makes the
+        addresses in the post absolute.
 
         Returns:
             Path to the saved directory.
@@ -1054,8 +1089,8 @@ class SakaCLI:
         base_dir.mkdir(parents=True, exist_ok=True)
 
         # Download Images & rewrite URLs
-        content = entry.content
         img_dir = base_dir / "images"
+        saved: dict[str, str] = {}  # Picture URL -> path inside the post folder
 
         if entry.images:
             img_dir.mkdir(exist_ok=True)
@@ -1066,7 +1101,6 @@ class SakaCLI:
                     ext = ext.split("?")[0]
                 img_name = f"img_{idx}.{ext}"
                 img_path = img_dir / img_name
-                local_path = f"./images/{img_name}"
 
                 try:
                     async with session.get(img_url) as resp:
@@ -1074,10 +1108,23 @@ class SakaCLI:
                             data = await resp.read()
                             async with aiofiles.open(img_path, "wb") as f:
                                 await f.write(data)
-                            content = content.replace(img_url, local_path)
-                except Exception as e:
-                    if logger:
-                        logger.warning(f"Failed to download image {img_url}: {e}")
+                            saved[img_url] = f"./images/{img_name}"
+                        else:
+                            logger.warning(
+                                "blog_picture_not_saved",
+                                post_id=entry.id,
+                                status=resp.status,
+                            )
+                except Exception as e:  # the type only: the text can hold a path
+                    logger.warning(
+                        "blog_picture_not_saved",
+                        post_id=entry.id,
+                        error_type=type(e).__name__,
+                    )
+
+        content = entry.content
+        if saved:
+            content = _use_saved_pictures(content, saved, scraper.normalize_url)
 
         # A post without a date gets no date line at all.
         date_line = (
