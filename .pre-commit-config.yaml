@@ -32,3 +32,19 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-push]
+
+  # Nothing public may name the person at the keyboard (see the script's docstring).
+  - repo: local
+    hooks:
+      - id: personal-info
+        name: no personal info in files
+        entry: uv run --no-project python scripts/check_personal_info.py files
+        language: system
+        stages: [pre-commit]
+      - id: personal-info-push
+        name: no personal info in commits
+        entry: uv run --no-project python scripts/check_personal_info.py push
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
